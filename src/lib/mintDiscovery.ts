@@ -41,7 +41,6 @@ const HTTP_INFO_TTL_SECONDS = 3600;
 const RELAY_QUERY_TIMEOUT_MS = 5_000;
 const VIEWER_GRAPH_TIMEOUT_MS = 2_500;
 const MAX_MINTS_TO_PROBE = 24;
-const MAX_ICON_BYTES = 256 * 1024;
 
 let sharedLoginHelper: SharedLoginAppHelper | null = null;
 let cachedBaseBytes: Uint8Array | null = null;
@@ -349,28 +348,6 @@ async function loadTrustContext(
   return trust;
 }
 
-async function fetchCorsSafeIconBlobUrl(rawIconUrl: unknown, signal?: AbortSignal): Promise<string | undefined> {
-  if (typeof rawIconUrl !== 'string') return undefined;
-  const trimmed = rawIconUrl.trim();
-  if (!trimmed.startsWith('https://')) return undefined;
-  try {
-    const res = await fetch(trimmed, {
-      mode: 'cors',
-      credentials: 'omit',
-      referrerPolicy: 'no-referrer',
-      signal,
-    });
-    if (!res.ok) return undefined;
-    const type = (res.headers.get('content-type') || '').toLowerCase();
-    if (!type.startsWith('image/')) return undefined;
-    const blob = await res.blob();
-    if (blob.size === 0 || blob.size > MAX_ICON_BYTES) return undefined;
-    return URL.createObjectURL(blob);
-  } catch {
-    return undefined;
-  }
-}
-
 async function fetchSingleMintHttpInfo(url: string, signal?: AbortSignal): Promise<MintHttpInfo> {
   const nowSec = Math.floor(Date.now() / 1000);
   const existing = httpInfoCache.get(url);
@@ -397,14 +374,12 @@ async function fetchSingleMintHttpInfo(url: string, signal?: AbortSignal): Promi
       return failed;
     }
     const data = (await response.json()) as Record<string, unknown>;
-    const iconUrl = await fetchCorsSafeIconBlobUrl(data.icon_url, controller.signal);
     const nuts = data.nuts && typeof data.nuts === 'object' ? Object.keys(data.nuts as Record<string, unknown>) : undefined;
     const info: MintHttpInfo = {
       name: typeof data.name === 'string' && data.name.trim() ? data.name.trim() : undefined,
       description: typeof data.description === 'string' && data.description.trim() ? data.description.trim() : undefined,
       pubkey: typeof data.pubkey === 'string' && data.pubkey.trim() ? data.pubkey.trim() : undefined,
       version: typeof data.version === 'string' && data.version.trim() ? data.version.trim() : undefined,
-      iconUrl,
       nuts,
       error: false,
       fetchedAt: nowSec,

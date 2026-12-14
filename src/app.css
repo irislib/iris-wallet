@@ -599,6 +599,16 @@ button:disabled {
   min-width: 0;
 }
 
+.mint-rec-top .row-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.mint-rec-top .row-end {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
 .mint-avatar {
   width: 38px;
   height: 38px;

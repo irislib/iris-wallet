@@ -1,0 +1,46 @@
+{
+  "name": "iris-wallet",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "description": "Shared Cashu ecash wallet and cross-origin wallet bridge for Iris apps (wallet.iris.to)",
+  "repository": "https://github.com/irislib/iris-wallet",
+  "homepage": "https://wallet.iris.to/",
+  "packageManager": "pnpm@10.24.0",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "test:unit": "vitest run tests/*.test.ts",
+    "test:worker": "node --test tests/worker.test.mjs",
+    "test:e2e": "pnpm run build && pnpm exec playwright test",
+    "test:e2e:built": "pnpm exec playwright test",
+    "test": "pnpm run test:unit && pnpm run test:worker && pnpm run check",
+    "deploy:worker": "pnpm run build && node ./scripts/deploy-worker-assets.mjs --name iris-wallet --script scripts/https-static-assets-worker.mjs --assets dist --domain wallet.iris.to",
+    "release:site": "node ./scripts/release-site.mjs wallet"
+  },
+  "dependencies": {
+    "@cashu/cashu-ts": "5.0.0-rc.4",
+    "@cashu/coco-core": "2.0.1",
+    "@cashu/coco-indexeddb": "2.0.1",
+    "@iris/nostr-content": "https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.39/iris-nostr-content-0.2.0.tgz",
+    "@iris/release-tools": "https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.29/iris-release-tools-0.2.1.tgz",
+    "@iris/wallet": "https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.43/iris-wallet-0.1.0.tgz",
+    "@scure/bip39": "^2.0.1",
+    "qrcode": "^1.5.4",
+    "svelte": "^5.25.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.61.1",
+    "@sveltejs/vite-plugin-svelte": "^5.0.3",
+    "@tsconfig/svelte": "^5.0.4",
+    "@types/node": "^22.15.0",
+    "@types/qrcode": "^1.5.5",
+    "svelte-check": "^4.1.5",
+    "typescript": "^5.8.3",
+    "vite": "^6.4.5",
+    "vitest": "^3.1.4"
+  }
+}

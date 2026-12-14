@@ -83,7 +83,7 @@ export function parseNwcConnection(value: string): NwcConnection {
     return { walletPubkey, secret, relays, relayHost, ...(lud16 ? { lud16 } : {}) };
   } catch {
     // Never include the URI or secret in error messages.
-    throw new Error('Enter a valid Nostr Wallet Connect (nostr+walletconnect://) URI with a wss:// relay.');
+    throw new Error('Enter a valid Nostr Wallet Connect URI with a wss:// relay.');
   }
 }
 

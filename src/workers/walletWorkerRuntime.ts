@@ -142,7 +142,8 @@ function safeErrorMessage(error: unknown): string {
     !message
     || /cashu[ab][a-z0-9_-]{40}/i.test(message)
     || /ln(?:bc|tb|bcrt|sb)[a-z0-9]{20}/i.test(message)
-    || /nostr\+walletconnect:/i.test(message)
+    || /nostr\+walletconnect:\/\/[a-z0-9]{16,}/i.test(message)
+    || /[?&]secret=[0-9a-f]{16,}/i.test(message)
   ) {
     return 'Wallet operation failed.';
   }

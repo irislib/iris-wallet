@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DEFAULT_SHARED_WALLET_ALLOWED_ORIGINS } from '@iris/wallet';
+import {
+  buildSharedWalletFramePolicy,
+  DEFAULT_SHARED_WALLET_ALLOWED_ORIGINS,
+  DEFAULT_SHARED_WALLET_BRIDGE_PATH,
+  DEFAULT_SHARED_WALLET_EMBED_PATH,
+} from '@iris/wallet';
 import worker, { DEFAULT_ALLOWED_FRAME_ANCESTORS } from '../scripts/https-static-assets-worker.mjs';
 
 function makeEnv(files = {}) {
@@ -30,36 +35,46 @@ test('redirects http to https with 308', async () => {
   assert.equal(res.headers.get('location'), 'https://wallet.iris.to/');
 });
 
-test('/bridge sets explicit frame-ancestors, connect-src https: wss:, COEP require-corp, CORP cross-origin, and no X-Frame-Options', async () => {
-  const res = await worker.fetch(
-    new Request('https://wallet.iris.to/bridge', { headers: { 'x-forwarded-proto': 'https' } }),
-    makeEnv({ '/bridge.html': '<script></script>' }),
-  );
-  assert.equal(res.status, 200);
-  const csp = res.headers.get('content-security-policy') ?? '';
-  assert.match(csp, /frame-ancestors .*https:\/\/social\.iris\.to/);
-  assert.match(csp, /connect-src https: wss:/);
-  assert.match(csp, /frame-src https:\/\/login\.iris\.to/);
-  assert.match(csp, /img-src 'self' data: blob:/);
-  assert.match(csp, /worker-src 'self'/);
-  assert.equal(res.headers.get('x-frame-options'), null);
-  assert.equal(res.headers.get('cross-origin-embedder-policy'), 'require-corp');
-  assert.equal(res.headers.get('cross-origin-resource-policy'), 'cross-origin');
-  assert.equal(res.headers.get('cache-control'), 'no-store');
+test('/bridge.html (and legacy /bridge) sets explicit frame-ancestors, connect-src https: wss:, COEP require-corp, CORP cross-origin, and no X-Frame-Options', async () => {
+  assert.equal(DEFAULT_SHARED_WALLET_BRIDGE_PATH, '/bridge.html');
+  for (const path of ['/bridge.html', '/bridge']) {
+    const res = await worker.fetch(
+      new Request(`https://wallet.iris.to${path}`, { headers: { 'x-forwarded-proto': 'https' } }),
+      makeEnv({ '/bridge.html': '<script></script>' }),
+    );
+    assert.equal(res.status, 200);
+    const csp = res.headers.get('content-security-policy') ?? '';
+    assert.match(csp, /frame-ancestors .*https:\/\/social\.iris\.to/);
+    assert.match(csp, /connect-src https: wss:/);
+    assert.match(csp, /frame-src https:\/\/login\.iris\.to/);
+    assert.match(csp, /img-src 'self' data: blob:/);
+    assert.match(csp, /worker-src 'self'/);
+    assert.equal(res.headers.get('x-frame-options'), null);
+    assert.equal(res.headers.get('cross-origin-embedder-policy'), 'require-corp');
+    assert.equal(res.headers.get('cross-origin-resource-policy'), 'cross-origin');
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+  }
+  const policy = buildSharedWalletFramePolicy();
+  assert.equal(policy.default, 'none');
+  assert.ok(policy.paths['/bridge.html']?.samePublisherApps.includes('torrents'));
+  assert.ok(policy.paths['/embed.html']?.samePublisherApps.includes('torrents'));
 });
 
-test('/embed allows framing by allowlisted *.iris.to origins with COEP require-corp and CORP cross-origin', async () => {
-  const res = await worker.fetch(
-    new Request('https://wallet.iris.to/embed', { headers: { 'x-forwarded-proto': 'https' } }),
-    makeEnv({ '/embed.html': '<div id="app"></div>' }),
-  );
-  assert.equal(res.status, 200);
-  const csp = res.headers.get('content-security-policy') ?? '';
-  assert.match(csp, /frame-ancestors .*https:\/\/video\.iris\.to/);
-  assert.match(csp, /frame-ancestors .*https:\/\/nostreddit\.iris\.to/);
-  assert.equal(res.headers.get('x-frame-options'), null);
-  assert.equal(res.headers.get('cross-origin-embedder-policy'), 'require-corp');
-  assert.equal(res.headers.get('cross-origin-resource-policy'), 'cross-origin');
+test('/embed.html (and legacy /embed) allows framing by allowlisted *.iris.to origins with COEP require-corp and CORP cross-origin', async () => {
+  assert.equal(DEFAULT_SHARED_WALLET_EMBED_PATH, '/embed.html');
+  for (const path of ['/embed.html', '/embed']) {
+    const res = await worker.fetch(
+      new Request(`https://wallet.iris.to${path}`, { headers: { 'x-forwarded-proto': 'https' } }),
+      makeEnv({ '/embed.html': '<div id="app"></div>' }),
+    );
+    assert.equal(res.status, 200);
+    const csp = res.headers.get('content-security-policy') ?? '';
+    assert.match(csp, /frame-ancestors .*https:\/\/video\.iris\.to/);
+    assert.match(csp, /frame-ancestors .*https:\/\/nostreddit\.iris\.to/);
+    assert.equal(res.headers.get('x-frame-options'), null);
+    assert.equal(res.headers.get('cross-origin-embedder-policy'), 'require-corp');
+    assert.equal(res.headers.get('cross-origin-resource-policy'), 'cross-origin');
+  }
 });
 
 test('/ wallet page forbids framing and sets COOP same-origin', async () => {

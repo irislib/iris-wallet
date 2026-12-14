@@ -2,6 +2,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
+import { buildSharedWalletFramePolicy } from '@iris/wallet';
 
 const rootDir = fileURLToPath(new URL('.', import.meta.url));
 
@@ -16,6 +17,13 @@ function portableHtmlPlugin(): Plugin {
     name: 'portable-html',
     apply: 'build',
     transformIndexHtml: { order: 'post', handler: sanitizePortableHtml },
+    generateBundle() {
+      this.emitFile({
+        type: 'asset',
+        fileName: 'iris-frame-policy.json',
+        source: `${JSON.stringify(buildSharedWalletFramePolicy(), null, 2)}\n`,
+      });
+    },
   };
 }
 

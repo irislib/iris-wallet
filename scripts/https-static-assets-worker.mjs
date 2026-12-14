@@ -135,6 +135,7 @@ export default {
       const immutable = isFingerprintedAsset(url.pathname);
       return withHeaders(response, [
         ...COMMON_HEADERS,
+        ['cross-origin-embedder-policy', 'require-corp'],
         ['cross-origin-resource-policy', 'same-origin'],
         ['cache-control', immutable ? 'public, max-age=31536000, immutable' : 'no-store'],
       ]);

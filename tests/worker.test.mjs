@@ -67,6 +67,7 @@ test('assets are immutable same-origin and unknown paths return 404', async () =
   );
   assert.equal(asset.status, 200);
   assert.equal(asset.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+  assert.equal(asset.headers.get('cross-origin-embedder-policy'), 'require-corp');
   assert.equal(asset.headers.get('cross-origin-resource-policy'), 'same-origin');
 
   const missing = await worker.fetch(

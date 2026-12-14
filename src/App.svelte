@@ -2,11 +2,13 @@
   import { onDestroy, onMount } from 'svelte';
   import { parseBolt11Millisats } from '@iris/nostr-content/bolt11';
   import {
+    DEFAULT_SHARED_WALLET_ALLOWED_HTREE_APPS,
     DEFAULT_SHARED_WALLET_ALLOWED_ORIGINS,
     DEFAULT_SHARED_WALLET_ID,
     getSharedWalletBackupUrl,
     normalizeSharedWalletId,
     normalizeSharedWalletOrigin,
+    parseLocalHtreeWalletAppOrigin,
     SHARED_WALLET_PROTOCOL,
   } from '@iris/wallet';
   import type {
@@ -38,12 +40,31 @@
 
   const isFramed = embedded || (typeof window !== 'undefined' && window.top !== window.self);
   const allowedParentOrigins = new Set(DEFAULT_SHARED_WALLET_ALLOWED_ORIGINS.map(normalizeSharedWalletOrigin));
+  const allowedParentHtreeApps = new Set<string>(DEFAULT_SHARED_WALLET_ALLOWED_HTREE_APPS);
+
+  function isAllowedParentOrigin(origin: string): boolean {
+    const localHost = typeof window !== 'undefined'
+      ? parseLocalHtreeWalletAppOrigin(window.location.origin)
+      : null;
+    if (localHost) {
+      const localCaller = parseLocalHtreeWalletAppOrigin(origin);
+      return Boolean(
+        localCaller
+        && localCaller.protocol === localHost.protocol
+        && localCaller.npub === localHost.npub
+        && localCaller.port === localHost.port
+        && localCaller.app !== localHost.app
+        && allowedParentHtreeApps.has(localCaller.app),
+      );
+    }
+    return allowedParentOrigins.has(origin);
+  }
 
   function resolveParentOrigin(): string | null {
     if (!isFramed || typeof document === 'undefined' || !document.referrer) return null;
     try {
       const origin = normalizeSharedWalletOrigin(document.referrer);
-      return allowedParentOrigins.has(origin) ? origin : null;
+      return isAllowedParentOrigin(origin) ? origin : null;
     } catch {
       return null;
     }
@@ -675,7 +696,7 @@
       } catch {
         return;
       }
-      if (!allowedParentOrigins.has(origin)) return;
+      if (!isAllowedParentOrigin(origin)) return;
       const data = event.data as { protocol?: string; type?: string; theme?: string; walletId?: string } | null;
       if (!data || data.protocol !== SHARED_WALLET_PROTOCOL) return;
       if (data.type === 'embed-theme') applyTheme(data.theme ?? null);

@@ -28,6 +28,7 @@
     "@iris/identity": "https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.45/iris-identity-0.6.3.tgz",
     "@iris/nostr-content": "https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.39/iris-nostr-content-0.2.0.tgz",
     "@iris/release-tools": "https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.29/iris-release-tools-0.2.1.tgz",
+    "@iris/svelte-ui": "https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.45/iris-svelte-ui-0.2.1.tgz",
     "@iris/wallet": "https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.45/iris-wallet-0.1.1.tgz",
     "@scure/bip39": "^2.0.1",
     "nostr-social-graph": "https://github.com/mmalmi/nostr-social-graph/releases/download/v4.4.2/nostr-social-graph-4.4.2.tgz",

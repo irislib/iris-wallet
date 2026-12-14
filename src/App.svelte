@@ -21,6 +21,17 @@
   } from './lib/walletTypes';
   import { subscribeWalletSnapshots, walletTopLevelApi } from './lib/walletWorkerTransport';
   import { renderQrDataUrl } from './lib/qr';
+  import {
+    CURRENCY_LABELS,
+    fetchWalletExchangeRates,
+    FIAT_CURRENCIES,
+    formatFiatEquivalent,
+    readCachedWalletExchangeRates,
+    readSelectedFiatCurrency,
+    saveSelectedFiatCurrency,
+    type ExchangeRateSnapshot,
+    type WalletFiatDisplay,
+  } from './lib/exchangeRates';
   import DiscoverMints from './components/DiscoverMints.svelte';
 
   export let embedded = false;
@@ -62,11 +73,18 @@
   let wallets: WalletSummary[] = [];
   let selectedWalletId = DEFAULT_SHARED_WALLET_ID;
   let snapshot: WalletSnapshot = EMPTY_SNAPSHOT;
-  let activeTab: 'activity' | 'mints' | 'backup' = 'activity';
+  let activeTab: 'activity' | 'mints' = 'activity';
   let loading = true;
   let refreshing = false;
   let notice: { tone: 'info' | 'ok' | 'error'; text: string } | null = null;
   let persistedStorage: boolean | null = null;
+  let walletMenuOpen = false;
+  let walletMenuEl: HTMLDivElement | null = null;
+  let settingsOpen = false;
+  let addWalletOpen = false;
+  let addWalletMode: 'cashu' | 'nwc' | 'import' = 'cashu';
+  let fiatCurrency: WalletFiatDisplay = 'USD';
+  let exchangeRates: ExchangeRateSnapshot | null = null;
 
   // Receive modal state
   let receiveOpen = false;
@@ -126,6 +144,14 @@
   $: if (isNwcActive && activeTab === 'mints') activeTab = 'activity';
   $: trustedMints = snapshot.mints.filter((m) => m.trusted);
   $: backupDeepLink = getSharedWalletBackupUrl(selectedWalletId, typeof window !== 'undefined' ? window.location.origin : undefined);
+  $: manageWalletsDeepLink = `${typeof window !== 'undefined' ? window.location.origin : 'https://wallet.iris.to'}/?wallet=${encodeURIComponent(selectedWalletId)}#wallets`;
+  $: activeWalletLabel = activeWalletSummary
+    ? `${activeWalletSummary.name}${activeWalletSummary.backend === 'nwc' ? ' (NWC)' : activeWalletSummary.kind === 'routing' ? ' (Routing)' : ''}`
+    : snapshot.walletName || 'Main Wallet';
+  $: menuWallets = wallets.length > 0
+    ? wallets
+    : [{ id: DEFAULT_SHARED_WALLET_ID, name: 'Main Wallet', kind: 'main', backend: 'cashu', createdAt: 0, updatedAt: 0 } satisfies WalletSummary];
+  $: fiatEquivalent = loading ? '' : formatFiatEquivalent(snapshot.spendableBits, fiatCurrency, exchangeRates);
   $: if (!receiveMintUrl && trustedMints.length > 0) receiveMintUrl = trustedMints[0].url;
   $: if (sendMintUrl && !snapshot.balances.some((b) => b.mintUrl === sendMintUrl)) sendMintUrl = '';
 
@@ -216,6 +242,7 @@
   }
 
   async function switchWallet(nextId: string): Promise<void> {
+    walletMenuOpen = false;
     const prevId = selectedWalletId;
     backupSecret = null;
     if (prevId && prevId !== nextId) {
@@ -491,6 +518,43 @@
     }
   }
 
+  function openSettingsModal(): void {
+    if (isFramed) return;
+    walletMenuOpen = false;
+    backupSecret = null;
+    renameInput = snapshot.walletName || activeWalletSummary?.name || '';
+    settingsOpen = true;
+  }
+
+  function openAddWalletModal(mode: 'cashu' | 'nwc' | 'import' = 'cashu'): void {
+    if (isFramed) return;
+    walletMenuOpen = false;
+    addWalletMode = mode;
+    addWalletOpen = true;
+  }
+
+  function selectFiatCurrency(next: WalletFiatDisplay): void {
+    fiatCurrency = saveSelectedFiatCurrency(next);
+    if (next !== 'OFF' && !exchangeRates) {
+      void fetchWalletExchangeRates().then((res) => { if (res) exchangeRates = res; });
+    }
+  }
+
+  function handleWindowClick(event: MouseEvent): void {
+    if (!walletMenuOpen) return;
+    const target = event.target as Node | null;
+    if (walletMenuEl && target && !walletMenuEl.contains(target)) {
+      walletMenuOpen = false;
+    }
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent): void {
+    if (event.key !== 'Escape') return;
+    if (walletMenuOpen) walletMenuOpen = false;
+    else if (settingsOpen && !manageBusy && !backupBusy) settingsOpen = false;
+    else if (addWalletOpen && !manageBusy) addWalletOpen = false;
+  }
+
   async function createNewWallet(): Promise<void> {
     manageBusy = true;
     try {
@@ -499,6 +563,7 @@
         kind: newWalletKind,
       });
       newWalletName = '';
+      addWalletOpen = false;
       await switchWallet(created.id);
       setNotice('ok', `Created wallet "${created.name}".`);
     } catch (error) {
@@ -518,6 +583,7 @@
       });
       nwcWalletName = '';
       nwcUriInput = '';
+      addWalletOpen = false;
       await switchWallet(connected.id);
       activeTab = 'activity';
       setNotice('ok', `Connected NWC wallet "${connected.name}".`);
@@ -539,6 +605,7 @@
       });
       importWalletName = '';
       importSecret = '';
+      addWalletOpen = false;
       await switchWallet(imported.id);
       activeTab = 'mints';
       setNotice('ok', `Imported "${imported.name}". Add your mints and click Restore to recover proofs.`);
@@ -571,6 +638,7 @@
       const wasNwc = isNwcActive;
       await walletTopLevelApi.deleteWallet(toDelete);
       backupSecret = null;
+      settingsOpen = false;
       await switchWallet(DEFAULT_SHARED_WALLET_ID);
       setNotice('ok', wasNwc ? 'NWC wallet disconnected.' : 'Wallet deleted.');
     } catch (error) {
@@ -582,8 +650,13 @@
 
   function applyHashRoute(): void {
     const hash = window.location.hash.replace(/^#\/?/, '').toLowerCase();
-    if (!isFramed && (hash === 'backup' || hash === 'wallets')) activeTab = 'backup';
-    else if (hash === 'mints') activeTab = 'mints';
+    if (!isFramed && (hash === 'backup' || hash === 'settings')) {
+      settingsOpen = true;
+    } else if (!isFramed && (hash === 'wallets' || hash === 'add-wallet')) {
+      addWalletOpen = true;
+    } else if (hash === 'mints') {
+      activeTab = 'mints';
+    }
   }
 
   onMount(() => {
@@ -625,6 +698,12 @@
       ));
     });
 
+    fiatCurrency = readSelectedFiatCurrency();
+    exchangeRates = readCachedWalletExchangeRates();
+    if (fiatCurrency !== 'OFF') {
+      void fetchWalletExchangeRates().then((res) => { if (res) exchangeRates = res; });
+    }
+
     void refreshStorageStatus();
     void loadWalletListAndSnapshot(selectedWalletId);
 
@@ -640,33 +719,101 @@
   });
 </script>
 
+<svelte:window on:click={handleWindowClick} on:keydown={handleWindowKeydown} />
+
 <main class="shell">
   <header class="topbar">
     <div class="brand">
       <img src="./iris-wallet-icon.svg" alt="Iris Wallet" />
-      <div class="wallet-select-wrap">
-        <select
-          class="pill-select"
+      <div class="wallet-select-wrap" bind:this={walletMenuEl}>
+        <button
+          type="button"
+          class="wallet-menu-btn"
           aria-label="Active wallet"
+          aria-haspopup="menu"
+          aria-expanded={walletMenuOpen}
           data-testid="wallet-selector"
-          value={selectedWalletId}
-          on:change={(e) => void switchWallet(e.currentTarget.value)}
+          data-wallet-id={selectedWalletId}
+          on:click|stopPropagation={() => walletMenuOpen = !walletMenuOpen}
         >
-          {#if wallets.length === 0}
-            <option value={DEFAULT_SHARED_WALLET_ID}>Main Wallet</option>
-          {:else}
-            {#each wallets as w (w.id)}
-              <option value={w.id}>
-                {w.name}{w.backend === 'nwc' ? ' (NWC)' : w.kind === 'routing' ? ' (Routing)' : ''}
-              </option>
+          <span class="wallet-menu-label">{activeWalletLabel}</span>
+          <span class="wallet-menu-caret" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 20 20" fill="currentColor">
+              <path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd"/>
+            </svg>
+          </span>
+        </button>
+
+        {#if walletMenuOpen}
+          <div class="wallet-popover" role="menu" data-testid="wallet-menu">
+            {#each menuWallets as w (w.id)}
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked={w.id === selectedWalletId}
+                class="wallet-popover-item"
+                class:active={w.id === selectedWalletId}
+                data-testid="wallet-option"
+                data-wallet-id={w.id}
+                on:click={() => void switchWallet(w.id)}
+              >
+                <span class="wallet-popover-main">
+                  <span class="wallet-popover-name">
+                    {w.name}{w.backend === 'nwc' ? ' (NWC)' : w.kind === 'routing' ? ' (Routing)' : ''}
+                  </span>
+                  {#if w.spendableBits !== undefined}
+                    <span class="wallet-popover-sub">{formatSats(w.spendableBits)} sats</span>
+                  {/if}
+                </span>
+                {#if w.id === selectedWalletId}
+                  <span class="wallet-popover-check" aria-hidden="true">
+                    <svg width="16" height="16" viewBox="0 0 20 20" fill="currentColor">
+                      <path fill-rule="evenodd" d="M16.704 4.153a.75.75 0 01.143 1.052l-8 10.5a.75.75 0 01-1.127.075l-4.5-4.5a.75.75 0 011.06-1.06l3.894 3.893 7.48-9.817a.75.75 0 011.05-.143z" clip-rule="evenodd"/>
+                    </svg>
+                  </span>
+                {/if}
+              </button>
             {/each}
-          {/if}
-        </select>
-        <span class="select-caret" aria-hidden="true">
-          <svg width="14" height="14" viewBox="0 0 20 20" fill="currentColor">
-            <path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd"/>
-          </svg>
-        </span>
+
+            <div class="wallet-popover-divider"></div>
+
+            {#if isFramed}
+              <a
+                href={manageWalletsDeepLink}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="wallet-popover-action"
+                data-testid="wallet-menu-manage-external"
+                on:click={() => walletMenuOpen = false}
+              >
+                Manage wallets ↗
+              </a>
+            {:else}
+              <button
+                type="button"
+                class="wallet-popover-action"
+                data-testid="wallet-menu-add"
+                on:click={() => openAddWalletModal('cashu')}
+              >
+                <svg width="15" height="15" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                  <path d="M10.75 4.75a.75.75 0 00-1.5 0v4.5h-4.5a.75.75 0 000 1.5h4.5v4.5a.75.75 0 001.5 0v-4.5h4.5a.75.75 0 000-1.5h-4.5v-4.5z"/>
+                </svg>
+                Add or connect wallet
+              </button>
+              <button
+                type="button"
+                class="wallet-popover-action"
+                data-testid="wallet-menu-settings"
+                on:click={openSettingsModal}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v9.8z"/>
+                </svg>
+                Backup &amp; settings
+              </button>
+            {/if}
+          </div>
+        {/if}
       </div>
     </div>
 
@@ -698,12 +845,12 @@
         <button
           type="button"
           class="icon-btn"
-          aria-label="Backup and wallets"
-          data-testid="wallet-backup-shortcut"
-          on:click={() => activeTab = 'backup'}
+          aria-label="Wallet settings and backup"
+          data-testid="wallet-settings-btn"
+          on:click={openSettingsModal}
         >
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
-            <path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v9.8z"/>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path fill-rule="evenodd" d="M11.078 2.25c-.917 0-1.699.663-1.85 1.567L9.05 4.889c-.02.12-.115.26-.297.348a7.493 7.493 0 00-.986.57c-.166.115-.334.126-.45.083L6.3 5.508a1.875 1.875 0 00-2.282.819l-.922 1.597a1.875 1.875 0 00.432 2.385l.84.692c.095.078.17.229.154.43a7.598 7.598 0 000 1.139c.015.2-.059.352-.153.43l-.841.692a1.875 1.875 0 00-.432 2.385l.922 1.597a1.875 1.875 0 002.282.818l1.019-.382c.115-.043.283-.031.45.082.312.214.641.405.985.57.182.088.277.228.297.35l.178 1.071c.151.904.933 1.567 1.85 1.567h1.844c.916 0 1.699-.663 1.85-1.567l.178-1.072c.02-.12.114-.26.297-.349.344-.165.673-.356.985-.57.167-.114.335-.125.45-.082l1.02.382a1.875 1.875 0 002.28-.819l.923-1.597a1.875 1.875 0 00-.432-2.385l-.84-.692c-.095-.078-.17-.229-.154-.43a7.614 7.614 0 000-1.139c-.016-.2.059-.352.153-.43l.84-.692c.708-.582.891-1.59.433-2.385l-.922-1.597a1.875 1.875 0 00-2.282-.818l-1.02.382c-.114.043-.282.031-.449-.083a7.49 7.49 0 00-.985-.57c-.183-.087-.277-.227-.297-.348l-.179-1.072a1.875 1.875 0 00-1.85-1.567h-1.843zM12 15.75a3.75 3.75 0 100-7.5 3.75 3.75 0 000 7.5z" clip-rule="evenodd"/>
           </svg>
         </button>
       {/if}
@@ -725,7 +872,15 @@
         {#if persistedStorage === true}
           <span class="badge ok">Persistent storage</span>
         {:else if persistedStorage === false}
-          <span class="badge warn">Back up phrase</span>
+          {#if isFramed}
+            <a href={backupDeepLink} target="_blank" rel="noopener noreferrer" class="badge warn" style="text-decoration: none;">
+              Back up phrase
+            </a>
+          {:else}
+            <button type="button" class="badge warn badge-btn" on:click={openSettingsModal}>
+              Back up phrase
+            </button>
+          {/if}
         {/if}
       {/if}
     </div>
@@ -733,6 +888,9 @@
     <p class="balance-value" data-testid="wallet-balance" data-unit="sat">
       {loading ? '—' : formatSats(snapshot.spendableBits)}<span class="balance-unit">sats</span>
     </p>
+    {#if fiatEquivalent}
+      <p class="balance-sub" data-testid="wallet-fiat-balance">{fiatEquivalent}</p>
+    {/if}
     {#if snapshot.reservedBits > 0}
       <p class="balance-sub">{formatSats(snapshot.reservedBits)} sats pending</p>
     {/if}
@@ -754,23 +912,18 @@
     </div>
   {/if}
 
-  <nav class="tabs" aria-label="Wallet sections">
-    <button type="button" class="tab" class:active={activeTab === 'activity'} data-testid="wallet-tab-activity" on:click={() => activeTab = 'activity'}>
-      Activity
-    </button>
-    {#if !isNwcActive}
+  {#if !isNwcActive}
+    <nav class="tabs" aria-label="Wallet sections">
+      <button type="button" class="tab" class:active={activeTab === 'activity'} data-testid="wallet-tab-activity" on:click={() => activeTab = 'activity'}>
+        Activity
+      </button>
       <button type="button" class="tab" class:active={activeTab === 'mints'} data-testid="wallet-tab-mints" on:click={() => activeTab = 'mints'}>
         Mints
       </button>
-    {/if}
-    {#if !isFramed}
-      <button type="button" class="tab" class:active={activeTab === 'backup'} data-testid="wallet-tab-backup" on:click={() => activeTab = 'backup'}>
-        Wallets &amp; Backup
-      </button>
-    {/if}
-  </nav>
+    </nav>
+  {/if}
 
-  {#if activeTab === 'activity'}
+  {#if activeTab === 'activity' || isNwcActive}
     {#if snapshot.history.length === 0}
       <div class="empty">
         {#if isNwcActive}
@@ -868,161 +1021,204 @@
       onNotice={(kind, text) => setNotice(kind, text)}
       {reviewRequest}
     />
-  {:else if !isFramed}
-    {#if isNwcActive}
-      <section class="card" data-testid="nwc-connected-section">
-        <h2 class="card-title">Connected NWC wallet — {snapshot.walletName}</h2>
-        <p class="card-copy">
-          Connected via Nostr Wallet Connect ({nwcRelayHost}). Your funds and recovery keys stay on your Lightning wallet provider; the connection secret stays isolated on <code>wallet.iris.to</code>.
-        </p>
-        {#if nwcLud16}
-          <p class="card-copy">Lightning address: <code>{nwcLud16}</code></p>
-        {/if}
-        {#if nwcMethods.length > 0}
-          <div class="mint-meta">
-            {#each nwcMethods as method (method)}
-              <span class="badge">{method}</span>
-            {/each}
+  {/if}
+</main>
+
+{#if !isFramed && settingsOpen}
+  <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+  <div class="modal-backdrop" on:click|self={() => !manageBusy && !backupBusy && (settingsOpen = false)}>
+    <div class="modal" role="dialog" aria-label="Wallet settings and backup" data-testid="wallet-settings-modal">
+      <div class="modal-header">
+        <h2>Settings &amp; Backup</h2>
+        <button type="button" class="icon-btn" aria-label="Close" disabled={manageBusy || backupBusy} on:click={() => settingsOpen = false}>×</button>
+      </div>
+
+      {#if isNwcActive}
+        <div class="modal-section" data-testid="nwc-connected-section">
+          <h3>Connected NWC wallet — {snapshot.walletName}</h3>
+          <p class="card-copy">
+            Connected via Nostr Wallet Connect ({nwcRelayHost}). Funds and recovery keys stay on your Lightning wallet provider; the connection secret stays isolated on <code>wallet.iris.to</code>.
+          </p>
+          {#if nwcLud16}
+            <p class="card-copy">Lightning address: <code>{nwcLud16}</code></p>
+          {/if}
+          {#if nwcMethods.length > 0}
+            <div class="mint-meta">
+              {#each nwcMethods as method (method)}
+                <span class="badge">{method}</span>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {:else}
+        <div class="modal-section" data-testid="backup-section">
+          <h3>Recovery phrase — {snapshot.walletName}</h3>
+          <p class="card-copy">
+            Cashu keys stay in this browser on <code>wallet.iris.to</code> and are shared securely with Iris apps without exposing seeds. Save this phrase to restore proofs from your mints (NUT-13).
+          </p>
+          <div class="actions" style="justify-content: flex-start; margin-top: 0;">
+            {#if !backupSecret}
+              <button type="button" class="btn btn-secondary btn-sm" data-testid="backup-reveal" disabled={backupBusy} on:click={() => void revealBackup()}>
+                {backupBusy ? 'Loading…' : 'Reveal recovery phrase'}
+              </button>
+            {:else}
+              <button type="button" class="btn btn-secondary btn-sm" on:click={() => backupSecret = null}>Hide secret</button>
+            {/if}
+            {#if persistedStorage !== true}
+              <button type="button" class="btn btn-secondary btn-sm" on:click={() => void requestPersistence()}>
+                Request persistent storage
+              </button>
+            {/if}
           </div>
-        {/if}
-        <div>
-          <button type="button" class="btn btn-danger btn-sm" data-testid="nwc-disconnect" disabled={manageBusy} on:click={() => void deleteActiveWallet()}>
-            Disconnect NWC wallet
-          </button>
-        </div>
-      </section>
-    {:else}
-      <section class="card" data-testid="backup-section">
-        <h2 class="card-title">Recovery phrase — {snapshot.walletName}</h2>
-        <p class="card-copy">
-          Your Cashu wallet keys stay in this browser on <code>wallet.iris.to</code> and are shared securely with Iris apps without exposing seeds. Save this phrase to restore proofs from your mints (NUT-13) if site data is cleared.
-        </p>
 
-        <div class="actions" style="justify-content: flex-start;">
-          {#if !backupSecret}
-            <button type="button" class="btn btn-secondary" data-testid="backup-reveal" disabled={backupBusy} on:click={() => void revealBackup()}>
-              {backupBusy ? 'Loading…' : 'Reveal recovery phrase'}
-            </button>
-          {:else}
-            <button type="button" class="btn btn-secondary" on:click={() => backupSecret = null}>Hide secret</button>
-          {/if}
-          {#if persistedStorage !== true}
-            <button type="button" class="btn btn-secondary" on:click={() => void requestPersistence()}>
-              Request persistent storage
-            </button>
-          {/if}
-        </div>
-
-        {#if backupSecret}
-          {#if backupSecret.mnemonic}
+          {#if backupSecret}
+            {#if backupSecret.mnemonic}
+              <div class="field">
+                <label for="backup-mnemonic">12-word recovery phrase</label>
+                <textarea id="backup-mnemonic" class="textarea" data-testid="backup-mnemonic" readonly value={backupSecret.mnemonic}></textarea>
+                <div>
+                  <button type="button" class="btn btn-primary btn-sm" on:click={() => void copyText('mnemonic', backupSecret?.mnemonic ?? '')}>
+                    {copiedField === 'mnemonic' ? 'Copied phrase' : 'Copy phrase'}
+                  </button>
+                </div>
+              </div>
+            {/if}
             <div class="field">
-              <label for="backup-mnemonic">12-word recovery phrase</label>
-              <textarea id="backup-mnemonic" class="textarea" data-testid="backup-mnemonic" readonly value={backupSecret.mnemonic}></textarea>
+              <label for="backup-seed-hex">Hex seed (64 bytes)</label>
+              <textarea id="backup-seed-hex" class="textarea" data-testid="backup-seed-hex" readonly value={backupSecret.seedHex}></textarea>
               <div>
-                <button type="button" class="btn btn-primary btn-sm" on:click={() => void copyText('mnemonic', backupSecret?.mnemonic ?? '')}>
-                  {copiedField === 'mnemonic' ? 'Copied phrase' : 'Copy phrase'}
+                <button type="button" class="btn btn-secondary btn-sm" on:click={() => void copyText('seed', backupSecret?.seedHex ?? '')}>
+                  {copiedField === 'seed' ? 'Copied hex' : 'Copy hex seed'}
                 </button>
               </div>
             </div>
           {/if}
-          <div class="field">
-            <label for="backup-seed-hex">Hex seed (64 bytes)</label>
-            <textarea id="backup-seed-hex" class="textarea" data-testid="backup-seed-hex" readonly value={backupSecret.seedHex}></textarea>
-            <div>
-              <button type="button" class="btn btn-secondary btn-sm" on:click={() => void copyText('seed', backupSecret?.seedHex ?? '')}>
-                {copiedField === 'seed' ? 'Copied hex' : 'Copy hex seed'}
-              </button>
-            </div>
-          </div>
-        {/if}
-      </section>
-    {/if}
-
-    <section class="card" data-testid="connect-nwc-section">
-      <h2 class="card-title">Connect Lightning wallet (NWC)</h2>
-      <p class="card-copy">
-        Paste a Nostr Wallet Connect URI (Alby Hub, Coinos, Primal, self-hosted node) to pay and receive Lightning across Iris apps without moving funds into Cashu.
-      </p>
-      <form class="list" on:submit|preventDefault={() => void connectNwcWallet()}>
-        <input class="input" type="text" placeholder="Wallet name (optional, e.g. Alby Hub)" data-testid="nwc-wallet-name" bind:value={nwcWalletName} />
-        <input
-          class="input"
-          type="password"
-          autocomplete="off"
-          placeholder="nostr+walletconnect://..."
-          data-testid="nwc-wallet-uri"
-          bind:value={nwcUriInput}
-          required
-        />
-        <div>
-          <button type="submit" class="btn btn-primary" data-testid="nwc-wallet-submit" disabled={manageBusy || !nwcUriInput.trim()}>
-            {manageBusy ? 'Connecting…' : 'Connect NWC wallet'}
-          </button>
-        </div>
-      </form>
-    </section>
-
-    <section class="card">
-      <h2 class="card-title">Create separate wallet</h2>
-      <p class="card-copy">
-        Keep multiple Cashu wallets side by side — for example a separate capped Routing Pocket for future FIPS, Hashtree, or Nostr paid routing.
-      </p>
-      <form class="list" on:submit|preventDefault={() => void createNewWallet()}>
-        <div class="inline-form">
-          <input class="input" type="text" placeholder="Wallet name (e.g. Routing Pocket)" data-testid="create-wallet-name" bind:value={newWalletName} />
-          <select class="select" style="width: auto;" data-testid="create-wallet-kind" bind:value={newWalletKind}>
-            <option value="custom">Custom</option>
-            <option value="routing">Routing pocket</option>
-            <option value="main">Savings</option>
-          </select>
-        </div>
-        <div>
-          <button type="submit" class="btn btn-accent" data-testid="create-wallet-submit" disabled={manageBusy}>
-            Create wallet
-          </button>
-        </div>
-      </form>
-    </section>
-
-    <section class="card">
-      <h2 class="card-title">Restore or import wallet</h2>
-      <form class="list" on:submit|preventDefault={() => void importExistingWallet()}>
-        <input class="input" type="text" placeholder="Wallet label" data-testid="import-wallet-name" bind:value={importWalletName} />
-        <textarea
-          class="textarea"
-          placeholder="Paste 12/24-word recovery phrase or 128-character hex seed"
-          data-testid="import-wallet-secret"
-          bind:value={importSecret}
-        ></textarea>
-        <div>
-          <button type="submit" class="btn btn-secondary" data-testid="import-wallet-submit" disabled={manageBusy || !importSecret.trim()}>
-            Import wallet
-          </button>
-        </div>
-      </form>
-    </section>
-
-    <section class="card">
-      <h2 class="card-title">Manage active wallet</h2>
-      <form class="inline-form" on:submit|preventDefault={() => void renameActiveWallet()}>
-        <input class="input" type="text" bind:value={renameInput} aria-label="Wallet name" />
-        <button type="submit" class="btn btn-secondary" disabled={manageBusy}>Rename</button>
-      </form>
-      {#if selectedWalletId !== DEFAULT_SHARED_WALLET_ID}
-        <div>
-          <button
-            type="button"
-            class="btn btn-danger btn-sm"
-            disabled={manageBusy || (!isNwcActive && snapshot.totalBits > 0)}
-            on:click={() => void deleteActiveWallet()}
-          >
-            {isNwcActive ? 'Disconnect NWC wallet' : 'Delete empty wallet'}
-          </button>
         </div>
       {/if}
-    </section>
-  {/if}
-</main>
+
+      <div class="modal-divider"></div>
+
+      <div class="modal-section">
+        <h3>Display currency</h3>
+        <select
+          class="select"
+          aria-label="Fiat display currency"
+          data-testid="fiat-currency-select"
+          value={fiatCurrency}
+          on:change={(e) => selectFiatCurrency(e.currentTarget.value as WalletFiatDisplay)}
+        >
+          {#each FIAT_CURRENCIES as code (code)}
+            <option value={code}>{CURRENCY_LABELS[code]}</option>
+          {/each}
+          <option value="OFF">Hidden (sats only)</option>
+        </select>
+      </div>
+
+      <div class="modal-divider"></div>
+
+      <div class="modal-section">
+        <h3>Manage active wallet</h3>
+        <form class="inline-form" on:submit|preventDefault={() => void renameActiveWallet()}>
+          <input class="input" type="text" bind:value={renameInput} aria-label="Wallet name" />
+          <button type="submit" class="btn btn-secondary" disabled={manageBusy}>Rename</button>
+        </form>
+        {#if selectedWalletId !== DEFAULT_SHARED_WALLET_ID}
+          <div>
+            <button
+              type="button"
+              class="btn btn-danger btn-sm"
+              data-testid={isNwcActive ? 'nwc-disconnect' : 'wallet-delete'}
+              disabled={manageBusy || (!isNwcActive && snapshot.totalBits > 0)}
+              on:click={() => void deleteActiveWallet()}
+            >
+              {isNwcActive ? 'Disconnect NWC wallet' : 'Delete empty wallet'}
+            </button>
+          </div>
+        {/if}
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if !isFramed && addWalletOpen}
+  <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+  <div class="modal-backdrop" on:click|self={() => !manageBusy && (addWalletOpen = false)}>
+    <div class="modal" role="dialog" aria-label="Add wallet" data-testid="add-wallet-modal">
+      <div class="modal-header">
+        <h2>Add wallet</h2>
+        <button type="button" class="icon-btn" aria-label="Close" disabled={manageBusy} on:click={() => addWalletOpen = false}>×</button>
+      </div>
+
+      <div class="seg seg-3">
+        <button type="button" class:active={addWalletMode === 'cashu'} data-testid="add-wallet-tab-cashu" on:click={() => addWalletMode = 'cashu'}>
+          New Cashu
+        </button>
+        <button type="button" class:active={addWalletMode === 'nwc'} data-testid="add-wallet-tab-nwc" on:click={() => addWalletMode = 'nwc'}>
+          Connect NWC
+        </button>
+        <button type="button" class:active={addWalletMode === 'import'} data-testid="add-wallet-tab-import" on:click={() => addWalletMode = 'import'}>
+          Restore seed
+        </button>
+      </div>
+
+      {#if addWalletMode === 'cashu'}
+        <p class="card-copy">
+          Keep separate Cashu wallets side by side — for example a capped Routing Pocket for future FIPS, Hashtree, or Nostr paid routing.
+        </p>
+        <form class="list" on:submit|preventDefault={() => void createNewWallet()}>
+          <div class="inline-form">
+            <input class="input" type="text" placeholder="Wallet name (e.g. Routing Pocket)" data-testid="create-wallet-name" bind:value={newWalletName} />
+            <select class="select" style="width: auto;" data-testid="create-wallet-kind" bind:value={newWalletKind}>
+              <option value="custom">Custom</option>
+              <option value="routing">Routing pocket</option>
+              <option value="main">Savings</option>
+            </select>
+          </div>
+          <button type="submit" class="btn btn-primary" data-testid="create-wallet-submit" disabled={manageBusy}>
+            {manageBusy ? 'Creating…' : 'Create Cashu wallet'}
+          </button>
+        </form>
+      {:else if addWalletMode === 'nwc'}
+        <div class="list" data-testid="connect-nwc-section">
+          <p class="card-copy">
+            Paste a Nostr Wallet Connect URI (Alby Hub, Coinos, Primal, self-hosted node) to pay and receive Lightning across Iris apps without moving funds into Cashu.
+          </p>
+          <form class="list" on:submit|preventDefault={() => void connectNwcWallet()}>
+            <input class="input" type="text" placeholder="Wallet name (optional, e.g. Alby Hub)" data-testid="nwc-wallet-name" bind:value={nwcWalletName} />
+            <input
+              class="input"
+              type="password"
+              autocomplete="off"
+              placeholder="nostr+walletconnect://..."
+              data-testid="nwc-wallet-uri"
+              bind:value={nwcUriInput}
+              required
+            />
+            <button type="submit" class="btn btn-primary" data-testid="nwc-wallet-submit" disabled={manageBusy || !nwcUriInput.trim()}>
+              {manageBusy ? 'Connecting…' : 'Connect NWC wallet'}
+            </button>
+          </form>
+        </div>
+      {:else}
+        <p class="card-copy">
+          Import an existing 12/24-word recovery phrase or 64-byte hex seed, then restore proofs from your mints (NUT-13).
+        </p>
+        <form class="list" on:submit|preventDefault={() => void importExistingWallet()}>
+          <input class="input" type="text" placeholder="Wallet label" data-testid="import-wallet-name" bind:value={importWalletName} />
+          <textarea
+            class="textarea"
+            placeholder="Paste 12/24-word recovery phrase or 128-character hex seed"
+            data-testid="import-wallet-secret"
+            bind:value={importSecret}
+          ></textarea>
+          <button type="submit" class="btn btn-primary" data-testid="import-wallet-submit" disabled={manageBusy || !importSecret.trim()}>
+            {manageBusy ? 'Importing…' : 'Import wallet'}
+          </button>
+        </form>
+      {/if}
+    </div>
+  </div>
+{/if}
 
 {#if receiveOpen}
   <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->

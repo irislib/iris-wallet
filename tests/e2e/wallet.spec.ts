@@ -69,28 +69,34 @@ test('receives ecash token, persists across reload, reveals backup phrase, and s
   await expect.poll(displayedSats).toBe('1');
   await expect(balance).toHaveAttribute('data-unit', 'sat');
 
-  // Open Backup & Wallets tab, reveal 12-word phrase, create a Routing Pocket wallet.
-  await page.getByTestId('wallet-tab-backup').click();
+  // Open Settings & Backup modal from header gear button, reveal 12-word phrase, verify fiat currency selector.
+  await page.getByTestId('wallet-settings-btn').click();
   await page.getByTestId('backup-reveal').click();
   const mnemonic = await page.getByTestId('backup-mnemonic').inputValue();
   expect(mnemonic.trim().split(/\s+/)).toHaveLength(12);
   const seedHex = await page.getByTestId('backup-seed-hex').inputValue();
   expect(seedHex).toMatch(/^[0-9a-f]{128}$/);
+  await expect(page.getByTestId('fiat-currency-select')).toBeVisible();
+  await page.getByTestId('wallet-settings-modal').getByRole('button', { name: 'Close' }).click();
 
+  // Open wallet dropdown in header, create a Routing Pocket wallet.
+  await page.getByTestId('wallet-selector').click();
+  await page.getByTestId('wallet-menu-add').click();
   await page.getByTestId('create-wallet-name').fill('Routing Pocket');
   await page.getByTestId('create-wallet-kind').selectOption('routing');
   await page.getByTestId('create-wallet-submit').click();
   await expect.poll(displayedSats).toBe('0');
 
-  // Switch back to Main Wallet and confirm 1 sat is still there.
-  await page.getByTestId('wallet-selector').selectOption('default');
+  // Switch back to Main Wallet via header dropdown and confirm 1 sat is still there.
+  await page.getByTestId('wallet-selector').click();
+  await page.locator('[data-testid="wallet-option"][data-wallet-id="default"]').click();
   await expect.poll(displayedSats).toBe('1');
 
-  // Verify /embed shows balance + Receive/Send + Back up link, and NEVER exposes seed reveal UI.
+  // Verify /embed shows balance + Receive/Send + Back up link, and NEVER exposes seed reveal or settings modal.
   await page.goto('/embed.html?theme=dark#backup');
   await expect.poll(displayedSats).toBe('1');
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
-  await expect(page.getByTestId('wallet-tab-backup')).toHaveCount(0);
+  await expect(page.getByTestId('wallet-settings-btn')).toHaveCount(0);
   await expect(page.getByTestId('backup-reveal')).toHaveCount(0);
   await expect(page.getByTestId('embed-manage-link')).toHaveAttribute('href', /#backup$/);
 });
@@ -405,7 +411,9 @@ test('connects an NWC wallet, views balance/history, creates and pays Lightning 
     const nwcUri = `nostr+walletconnect://${walletPubkey}?relay=${encodeURIComponent(relay.url)}&secret=${clientSecretHex}&lud16=alice%40alby.example`;
 
     await page.goto('/');
-    await page.getByTestId('wallet-tab-backup').click();
+    await page.getByTestId('wallet-selector').click();
+    await page.getByTestId('wallet-menu-add').click();
+    await page.getByTestId('add-wallet-tab-nwc').click();
     await page.getByTestId('nwc-wallet-uri').fill(nwcUri);
     await page.getByTestId('nwc-wallet-submit').click();
 
@@ -433,18 +441,19 @@ test('connects an NWC wallet, views balance/history, creates and pays Lightning 
     await expect.poll(displayedSats, { timeout: 15_000 }).toBe('478');
 
     // /embed shows the NWC balance and hides connect/disconnect/backup controls
-    const selectedWalletId = await page.getByTestId('wallet-selector').inputValue();
+    const selectedWalletId = (await page.getByTestId('wallet-selector').getAttribute('data-wallet-id')) ?? '';
+    expect(selectedWalletId).toBeTruthy();
     await page.goto(`/embed.html?wallet=${encodeURIComponent(selectedWalletId)}`);
     await expect.poll(displayedSats, { timeout: 15_000 }).toBe('478');
     await expect(page.getByTestId('wallet-nwc-badge')).toBeVisible();
     await expect(page.getByTestId('connect-nwc-section')).toHaveCount(0);
     await expect(page.getByTestId('nwc-disconnect')).toHaveCount(0);
 
-    // Back on top-level, disconnecting an NWC wallet succeeds even with non-zero balance
+    // Back on top-level, #backup opens Settings modal where disconnecting an NWC wallet succeeds even with non-zero balance
     await page.goto(`/?wallet=${encodeURIComponent(selectedWalletId)}#backup`);
     await expect(page.getByTestId('nwc-connected-section')).toBeVisible({ timeout: 15_000 });
     await page.getByTestId('nwc-disconnect').click();
-    await expect(page.getByTestId('wallet-selector')).toHaveValue('default', { timeout: 10_000 });
+    await expect(page.getByTestId('wallet-selector')).toHaveAttribute('data-wallet-id', 'default', { timeout: 10_000 });
   } finally {
     await relay.close();
   }

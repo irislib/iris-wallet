@@ -32,6 +32,7 @@ import {
   deleteWalletRecord,
   getWalletRecord,
   hashWalletInvoice,
+  isNwcWalletRecord,
   listWalletRecords,
   readPaymentIntent,
   readSettledExternalQuotes,
@@ -39,9 +40,16 @@ import {
   requestDurableWalletStorage,
   writePaymentIntent,
   writeSettledExternalQuotes,
+  type CashuWalletRecord,
   type StoredWalletRecord,
   type WalletPaymentIntent,
 } from './walletRegistryStore';
+import {
+  clearNwcWalletCache,
+  connectAndSaveNwcWallet,
+  getCachedNwcSnapshot,
+  handleNwcWalletCommand,
+} from './nwcWalletRuntime';
 import type {
   WalletWorkerRequest,
   WalletWorkerResponse,
@@ -68,7 +76,7 @@ type WorkerRuntime = {
 
 type WalletInstanceState = {
   walletId: string;
-  record: StoredWalletRecord;
+  record: CashuWalletRecord;
   manager: Manager | null;
   repositories: IndexedDbRepositories | null;
   lockedClaim: LockedMintClaimController | null;
@@ -130,7 +138,12 @@ function operationResult(operation: {
 
 function safeErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message.trim() : '';
-  if (!message || /cashu[ab][a-z0-9_-]{40}/i.test(message) || /ln(?:bc|tb|bcrt|sb)[a-z0-9]{20}/i.test(message)) {
+  if (
+    !message
+    || /cashu[ab][a-z0-9_-]{40}/i.test(message)
+    || /ln(?:bc|tb|bcrt|sb)[a-z0-9]{20}/i.test(message)
+    || /nostr\+walletconnect:/i.test(message)
+  ) {
     return 'Wallet operation failed.';
   }
   return message.slice(0, 240);
@@ -165,6 +178,7 @@ async function buildSnapshot(entry: WalletInstanceState, manager: Manager): Prom
   return {
     walletId: entry.walletId,
     walletName: entry.record.name,
+    backend: 'cashu',
     initialized: true,
     active: entry.active,
     spendableBits: balances.reduce((total, item) => total + item.spendableBits, 0),
@@ -197,6 +211,9 @@ function scheduleSnapshot(entry: WalletInstanceState, runtime: WorkerRuntime): v
 async function getInstanceState(walletId: string): Promise<WalletInstanceState> {
   const id = resolveWalletId(walletId);
   const record = await getWalletRecord(id);
+  if (isNwcWalletRecord(record)) {
+    throw new SharedWalletError('INVALID_REQUEST', 'NWC wallets do not use a Cashu manager.');
+  }
   let entry = instances.get(id);
   if (!entry) {
     entry = {
@@ -454,10 +471,32 @@ async function listWalletsWithBalances(runtime: WorkerRuntime): Promise<{
   const records = await listWalletRecords();
   const summaries: WalletSummary[] = [];
   for (const record of records) {
-    const existing = instances.get(record.id);
     let spendableBits: number | undefined;
     let reservedBits: number | undefined;
     let totalBits: number | undefined;
+    if (isNwcWalletRecord(record)) {
+      const cached = getCachedNwcSnapshot(record.id);
+      if (cached) {
+        spendableBits = cached.spendableBits;
+        reservedBits = cached.reservedBits;
+        totalBits = cached.totalBits;
+      }
+      summaries.push({
+        id: record.id,
+        name: record.name,
+        kind: record.kind,
+        backend: 'nwc',
+        nwcRelayHost: record.nwcRelayHost,
+        nwcMethods: [...record.nwcMethods],
+        ...(record.nwcLud16 ? { nwcLud16: record.nwcLud16 } : {}),
+        createdAt: record.createdAt,
+        updatedAt: record.updatedAt,
+        ...(spendableBits !== undefined ? { spendableBits, reservedBits, totalBits } : {}),
+      });
+      continue;
+    }
+
+    const existing = instances.get(record.id);
     if (existing?.manager) {
       try {
         const snapshot = await buildSnapshot(existing, existing.manager);
@@ -472,6 +511,7 @@ async function listWalletsWithBalances(runtime: WorkerRuntime): Promise<{
       id: record.id,
       name: record.name,
       kind: record.kind,
+      backend: 'cashu',
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
       ...(spendableBits !== undefined ? { spendableBits, reservedBits, totalBits } : {}),
@@ -487,7 +527,7 @@ async function listWalletsWithBalances(runtime: WorkerRuntime): Promise<{
 async function executeCommand(
   request: WalletWorkerRequest,
   runtime: WorkerRuntime,
-): Promise<{ result: WalletWorkerResult; mutatedWallet?: WalletInstanceState }> {
+): Promise<{ result: WalletWorkerResult; mutatedWallet?: WalletInstanceState; pushedSnapshot?: WalletSnapshot }> {
   switch (request.type) {
     case 'wallet:listWallets':
       return { result: await listWalletsWithBalances(runtime) };
@@ -498,6 +538,7 @@ async function executeCommand(
           id: created.id,
           name: created.name,
           kind: created.kind,
+          backend: 'cashu',
           createdAt: created.createdAt,
           updatedAt: created.updatedAt,
           spendableBits: 0,
@@ -506,8 +547,30 @@ async function executeCommand(
         },
       };
     }
+    case 'wallet:connectNwcWallet': {
+      const { summary } = await connectAndSaveNwcWallet(request.input);
+      return { result: summary };
+    }
     case 'wallet:renameWallet': {
       const updated = await renameWalletRecord(request.walletId, request.name);
+      if (isNwcWalletRecord(updated)) {
+        const cached = getCachedNwcSnapshot(updated.id);
+        if (cached) cached.walletName = updated.name;
+        return {
+          result: {
+            id: updated.id,
+            name: updated.name,
+            kind: updated.kind,
+            backend: 'nwc',
+            nwcRelayHost: updated.nwcRelayHost,
+            nwcMethods: [...updated.nwcMethods],
+            ...(updated.nwcLud16 ? { nwcLud16: updated.nwcLud16 } : {}),
+            createdAt: updated.createdAt,
+            updatedAt: updated.updatedAt,
+          },
+          ...(cached ? { pushedSnapshot: cached } : {}),
+        };
+      }
       const entry = instances.get(updated.id);
       if (entry) entry.record = updated;
       return {
@@ -515,6 +578,7 @@ async function executeCommand(
           id: updated.id,
           name: updated.name,
           kind: updated.kind,
+          backend: 'cashu',
           createdAt: updated.createdAt,
           updatedAt: updated.updatedAt,
         },
@@ -532,6 +596,7 @@ async function executeCommand(
           id: created.id,
           name: created.name,
           kind: created.kind,
+          backend: 'cashu',
           createdAt: created.createdAt,
           updatedAt: created.updatedAt,
           spendableBits: 0,
@@ -544,6 +609,12 @@ async function executeCommand(
       const walletId = resolveWalletId(request.walletId);
       if (walletId === DEFAULT_SHARED_WALLET_ID) {
         throw new SharedWalletError('INVALID_REQUEST', 'The default wallet cannot be deleted.');
+      }
+      const record = await getWalletRecord(walletId);
+      if (isNwcWalletRecord(record)) {
+        clearNwcWalletCache(walletId);
+        await deleteWalletRecord(walletId);
+        return { result: { ok: true } };
       }
       const { entry, manager } = await getManager(walletId, runtime);
       const snapshot = await buildSnapshot(entry, manager);
@@ -562,6 +633,12 @@ async function executeCommand(
     }
     case 'wallet:exportBackup': {
       const record = await getWalletRecord(request.walletId ?? DEFAULT_SHARED_WALLET_ID);
+      if (isNwcWalletRecord(record)) {
+        throw new SharedWalletError(
+          'INVALID_REQUEST',
+          'NWC wallets are backed up by your connected Lightning wallet provider, not a local recovery phrase.',
+        );
+      }
       return {
         result: {
           walletId: record.id,
@@ -573,6 +650,15 @@ async function executeCommand(
     }
     default:
       break;
+  }
+
+  const targetRecord = await getWalletRecord(resolveWalletId(request.walletId));
+  if (isNwcWalletRecord(targetRecord)) {
+    const nwcOutcome = await handleNwcWalletCommand(targetRecord, request);
+    return {
+      result: nwcOutcome.result,
+      ...(nwcOutcome.snapshot ? { pushedSnapshot: nwcOutcome.snapshot } : {}),
+    };
   }
 
   const { entry, manager } = await getManager(request.walletId, runtime);
@@ -806,8 +892,11 @@ function paymentMayHaveStarted(request: WalletWorkerRequest, error: unknown): bo
 export function createWalletWorkerRequestHandler(runtime: WorkerRuntime) {
   return async (request: WalletWorkerRequest): Promise<void> => {
     try {
-      const { result, mutatedWallet } = await executeCommand(request, runtime);
+      const { result, mutatedWallet, pushedSnapshot } = await executeCommand(request, runtime);
       runtime.postMessage({ type: 'wallet:result', requestId: request.requestId, result });
+      if (pushedSnapshot) {
+        runtime.postMessage({ type: 'wallet:snapshot', snapshot: pushedSnapshot });
+      }
       if (mutatedWallet) {
         scheduleSnapshot(mutatedWallet, runtime);
         mutatedWallet.broadcast?.postMessage('changed');

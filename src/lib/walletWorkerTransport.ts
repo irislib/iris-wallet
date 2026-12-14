@@ -6,6 +6,7 @@ import {
 import type {
   WalletBackupSecret,
   WalletClaimExternalQuotesResult,
+  WalletConnectNwcInput,
   WalletCreateInput,
   WalletExternalMintQuote,
   WalletImportInput,
@@ -263,6 +264,9 @@ export const walletTopLevelApi = {
   ),
   importWallet: (input: WalletImportInput) => (
     requestWallet<WalletSummary>({ type: 'wallet:importWallet', input })
+  ),
+  connectNwcWallet: (input: WalletConnectNwcInput) => (
+    requestWallet<WalletSummary>({ type: 'wallet:connectNwcWallet', input })
   ),
   deleteWallet: (walletId: string) => (
     requestWallet<{ ok: true }>({ type: 'wallet:deleteWallet', walletId })

@@ -1,6 +1,7 @@
 import type {
   WalletBackupSecret,
   WalletClaimExternalQuotesResult,
+  WalletConnectNwcInput,
   WalletCreateInput,
   WalletExternalMintQuote,
   WalletImportInput,
@@ -61,6 +62,7 @@ export type WalletWorkerCommand =
   // Top-level-only management commands (never exposed over /bridge):
   | { type: 'wallet:exportBackup'; walletId?: string }
   | { type: 'wallet:importWallet'; input: WalletImportInput }
+  | { type: 'wallet:connectNwcWallet'; input: WalletConnectNwcInput }
   | { type: 'wallet:deleteWallet'; walletId: string }
   | { type: 'wallet:restoreMint'; walletId?: string; mintUrl: string };
 

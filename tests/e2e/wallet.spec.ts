@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import type { Duplex } from 'node:stream';
 import { expect, test } from '@playwright/test';
+import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
+import * as nip44 from 'nostr-tools/nip44';
 
 const provenance = JSON.parse(
   readFileSync(new URL('../../src/assets/socialGraphSnapshot.provenance.json', import.meta.url), 'utf8'),
@@ -185,4 +189,263 @@ test('discovers Web-of-Trust mints, discards unconnected spam, expands reviews, 
   await items.first().getByTestId('discover-mint-add').click();
   await expect(items.first().getByTestId('discover-mint-added')).toBeVisible({ timeout: 15_000 });
   await expect(page.getByTestId('wallet-mints-list')).toContainText('Trusted WoT Mint');
+});
+
+function makeValidBolt11(hrp: string): string {
+  const charset = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+  const gen = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+  const data = new Array<number>(52).fill(0);
+  const polymod = (values: number[]) => {
+    let chk = 1;
+    for (const v of values) {
+      const b = chk >>> 25;
+      chk = ((chk & 0x1ff_ffff) << 5) ^ v;
+      for (let i = 0; i < 5; i += 1) if ((b >>> i) & 1) chk ^= gen[i]!;
+    }
+    return chk;
+  };
+  const hrpExpand = [...hrp].map((c) => c.charCodeAt(0) >> 5).concat([0], [...hrp].map((c) => c.charCodeAt(0) & 31));
+  const mod = polymod([...hrpExpand, ...data, 0, 0, 0, 0, 0, 0]) ^ 1;
+  const checksum = Array.from({ length: 6 }, (_, i) => (mod >>> (5 * (5 - i))) & 31);
+  return `${hrp}1${[...data, ...checksum].map((v) => charset[v]).join('')}`;
+}
+
+function encodeWsTextFrame(text: string): Buffer {
+  const payload = Buffer.from(text, 'utf8');
+  if (payload.length < 126) {
+    return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
+  }
+  if (payload.length < 65536) {
+    const header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 126;
+    header.writeUInt16BE(payload.length, 2);
+    return Buffer.concat([header, payload]);
+  }
+  const header = Buffer.alloc(10);
+  header[0] = 0x81;
+  header[1] = 127;
+  header.writeBigUInt64BE(BigInt(payload.length), 2);
+  return Buffer.concat([header, payload]);
+}
+
+async function startLocalWsRelay(
+  onClient: (client: { send: (text: string) => void; onMessage: (fn: (text: string) => void) => void; onClose: (fn: () => void) => void }) => void,
+): Promise<{ url: string; close: () => Promise<void> }> {
+  const sockets = new Set<Duplex>();
+  const server: Server = createServer();
+  server.on('upgrade', (req, socket) => {
+    const key = req.headers['sec-websocket-key'];
+    if (typeof key !== 'string') {
+      socket.destroy();
+      return;
+    }
+    const accept = createHash('sha1')
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest('base64');
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    sockets.add(socket);
+
+    const msgListeners: Array<(text: string) => void> = [];
+    const closeListeners: Array<() => void> = [];
+    let buf = Buffer.alloc(0);
+
+    socket.on('data', (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 2) {
+        const opcode = buf[0]! & 0x0f;
+        const masked = (buf[1]! & 0x80) !== 0;
+        let len = buf[1]! & 0x7f;
+        let offset = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2);
+          offset = 4;
+        } else if (len === 127) {
+          if (buf.length < 10) return;
+          len = Number(buf.readBigUInt64BE(2));
+          offset = 10;
+        }
+        const maskLen = masked ? 4 : 0;
+        if (buf.length < offset + maskLen + len) return;
+        const mask = masked ? buf.subarray(offset, offset + 4) : null;
+        const payload = Buffer.from(buf.subarray(offset + maskLen, offset + maskLen + len));
+        buf = buf.subarray(offset + maskLen + len);
+        if (mask) {
+          for (let i = 0; i < payload.length; i += 1) payload[i] = payload[i]! ^ mask[i % 4]!;
+        }
+        if (opcode === 0x8) {
+          socket.end();
+          return;
+        }
+        if (opcode === 0x1) {
+          const text = payload.toString('utf8');
+          for (const fn of msgListeners) fn(text);
+        }
+      }
+    });
+
+    socket.on('close', () => {
+      sockets.delete(socket);
+      for (const fn of closeListeners) fn();
+    });
+
+    onClient({
+      send: (text: string) => {
+        if (!socket.destroyed) socket.write(encodeWsTextFrame(text));
+      },
+      onMessage: (fn) => msgListeners.push(fn),
+      onClose: (fn) => closeListeners.push(fn),
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  return {
+    url: `ws://127.0.0.1:${port}/`,
+    close: async () => {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+test('connects an NWC wallet, views balance/history, creates and pays Lightning invoices, and disconnects safely', async ({ page }) => {
+  const walletSk = generateSecretKey();
+  const clientSk = generateSecretKey();
+  const walletPubkey = getPublicKey(walletSk);
+  const clientSecretHex = [...clientSk].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const invoice21Sats = makeValidBolt11('lnbc210n');
+  const generatedInvoice = makeValidBolt11('lnbc500n');
+
+  let balanceMsats = 500_000;
+  const transactions: Array<Record<string, unknown>> = [
+    { type: 'incoming', amount: 500_000, payment_hash: 'initial-in', created_at: 1730000000, settled_at: 1730000005 },
+  ];
+
+  const infoEvent = finalizeEvent({
+    kind: 13_194,
+    created_at: Math.floor(Date.now() / 1_000),
+    tags: [['encryption', 'nip44_v2 nip04']],
+    content: 'get_info get_balance make_invoice pay_invoice list_transactions',
+  }, walletSk);
+
+  const activeSubscribers = new Set<(event: ReturnType<typeof finalizeEvent>) => void>();
+
+  const relay = await startLocalWsRelay((ws) => {
+    const subs = new Map<string, { kinds?: number[]; '#e'?: string[] }>();
+    const dispatch = (ev: ReturnType<typeof finalizeEvent>) => {
+      for (const [subId, filter] of subs) {
+        if (filter.kinds && !filter.kinds.includes(ev.kind)) continue;
+        if (filter['#e'] && !ev.tags.some((t) => t[0] === 'e' && filter['#e']!.includes(t[1]!))) continue;
+        ws.send(JSON.stringify(['EVENT', subId, ev]));
+      }
+    };
+    activeSubscribers.add(dispatch);
+    ws.onClose(() => activeSubscribers.delete(dispatch));
+
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(raw) as unknown[];
+      if (msg[0] === 'REQ') {
+        const subId = String(msg[1]);
+        const filter = (msg[2] ?? {}) as { kinds?: number[]; '#e'?: string[] };
+        subs.set(subId, filter);
+        if (filter.kinds?.includes(13_194)) {
+          ws.send(JSON.stringify(['EVENT', subId, infoEvent]));
+        }
+        ws.send(JSON.stringify(['EOSE', subId]));
+      } else if (msg[0] === 'CLOSE') {
+        subs.delete(String(msg[1]));
+      } else if (msg[0] === 'EVENT') {
+        const reqEvent = msg[1] as { id: string; pubkey: string; content: string };
+        ws.send(JSON.stringify(['OK', reqEvent.id, true, '']));
+        const convKey = nip44.getConversationKey(walletSk, reqEvent.pubkey);
+        const { method, params } = JSON.parse(nip44.decrypt(reqEvent.content, convKey)) as {
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        let result: Record<string, unknown> = {};
+        if (method === 'get_info') {
+          result = { alias: 'Alby Hub' };
+        } else if (method === 'get_balance') {
+          result = { balance: balanceMsats };
+        } else if (method === 'list_transactions') {
+          result = { transactions };
+        } else if (method === 'make_invoice') {
+          result = { invoice: generatedInvoice, payment_hash: 'hash-50', expires_at: Math.floor(Date.now() / 1_000) + 600 };
+        } else if (method === 'pay_invoice') {
+          expect(params?.invoice).toBe(invoice21Sats);
+          balanceMsats -= 22_000; // 21 sat + 1 sat fee
+          transactions.unshift({
+            type: 'outgoing',
+            amount: 21_000,
+            payment_hash: 'paid-21',
+            created_at: Math.floor(Date.now() / 1_000),
+            settled_at: Math.floor(Date.now() / 1_000),
+          });
+          result = { preimage: 'preimage-21', fees_paid: 1_000 };
+        }
+        const resEvent = finalizeEvent({
+          kind: 23_195,
+          created_at: Math.floor(Date.now() / 1_000),
+          tags: [['p', reqEvent.pubkey], ['e', reqEvent.id]],
+          content: nip44.encrypt(JSON.stringify({ result_type: method, result }), convKey),
+        }, walletSk);
+        setTimeout(() => {
+          for (const fn of activeSubscribers) fn(resEvent);
+        }, 10);
+      }
+    });
+  });
+
+  try {
+    const nwcUri = `nostr+walletconnect://${walletPubkey}?relay=${encodeURIComponent(relay.url)}&secret=${clientSecretHex}&lud16=alice%40alby.example`;
+
+    await page.goto('/');
+    await page.getByTestId('wallet-tab-backup').click();
+    await page.getByTestId('nwc-wallet-uri').fill(nwcUri);
+    await page.getByTestId('nwc-wallet-submit').click();
+
+    const balance = page.getByTestId('wallet-balance');
+    const displayedSats = async () => (await balance.innerText()).replace(/[^0-9-]/g, '');
+    await expect.poll(displayedSats, { timeout: 15_000 }).toBe('500');
+    await expect(page.getByTestId('wallet-nwc-badge')).toBeVisible();
+    await expect(page.getByTestId('wallet-tab-mints')).toHaveCount(0);
+    await expect(page.getByTestId('wallet-history-list')).toContainText('500');
+
+    // Receive opens directly in Lightning mode (no Cashu tab) and creates an NWC invoice
+    await page.getByTestId('wallet-receive').click();
+    await expect(page.getByTestId('receive-ecash-tab')).toHaveCount(0);
+    await page.getByTestId('receive-lightning-amount').fill('50');
+    await page.getByTestId('receive-lightning-submit').click();
+    await expect(page.getByTestId('receive-lightning-invoice')).toHaveValue(generatedInvoice, { timeout: 10_000 });
+    await page.getByRole('button', { name: 'Close' }).click();
+
+    // Send opens directly in Lightning mode and pays a 21-sat BOLT-11 invoice via NWC
+    await page.getByTestId('wallet-send').click();
+    await expect(page.getByTestId('send-ecash-tab')).toHaveCount(0);
+    await page.getByTestId('send-lightning-input').fill(invoice21Sats);
+    await page.getByTestId('send-lightning-prepare').click();
+    await page.getByTestId('send-lightning-pay').click();
+    await expect.poll(displayedSats, { timeout: 15_000 }).toBe('478');
+
+    // /embed shows the NWC balance and hides connect/disconnect/backup controls
+    const selectedWalletId = await page.getByTestId('wallet-selector').inputValue();
+    await page.goto(`/embed.html?wallet=${encodeURIComponent(selectedWalletId)}`);
+    await expect.poll(displayedSats, { timeout: 15_000 }).toBe('478');
+    await expect(page.getByTestId('wallet-nwc-badge')).toBeVisible();
+    await expect(page.getByTestId('connect-nwc-section')).toHaveCount(0);
+    await expect(page.getByTestId('nwc-disconnect')).toHaveCount(0);
+
+    // Back on top-level, disconnecting an NWC wallet succeeds even with non-zero balance
+    await page.goto(`/?wallet=${encodeURIComponent(selectedWalletId)}#backup`);
+    await expect(page.getByTestId('nwc-connected-section')).toBeVisible({ timeout: 15_000 });
+    await page.getByTestId('nwc-disconnect').click();
+    await expect(page.getByTestId('wallet-selector')).toHaveValue('default', { timeout: 10_000 });
+  } finally {
+    await relay.close();
+  }
 });

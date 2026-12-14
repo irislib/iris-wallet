@@ -9,7 +9,6 @@ import {
   type SharedWalletExternalMintQuoteState,
   type SharedWalletHistoryItem,
   type SharedWalletKind,
-  type SharedWalletListResult,
   type SharedWalletLockedMintQuote,
   type SharedWalletMint,
   type SharedWalletMintInvoice,
@@ -28,16 +27,30 @@ import {
 export const DEFAULT_WALLET_ID = DEFAULT_SHARED_WALLET_ID;
 export const WALLET_COCO_DB_PREFIX = 'iris-wallet-coco-';
 
+export type WalletBackend = 'cashu' | 'nwc';
 export type WalletOperationKind = SharedWalletOperationKind;
 export type WalletKind = SharedWalletKind;
 export type WalletPurpose = SharedWalletPurpose;
-export type WalletSummary = SharedWalletSummary;
-export type WalletListResult = SharedWalletListResult;
+export type WalletSummary = SharedWalletSummary & {
+  backend?: WalletBackend;
+  nwcRelayHost?: string;
+  nwcMethods?: string[];
+  nwcLud16?: string;
+};
+export type WalletListResult = {
+  defaultWalletId: string;
+  wallets: WalletSummary[];
+};
 export type WalletCreateInput = SharedWalletCreateInput;
 export type WalletBalance = SharedWalletBalance;
 export type WalletMint = SharedWalletMint;
 export type WalletHistoryItem = SharedWalletHistoryItem;
-export type WalletSnapshot = SharedWalletSnapshot;
+export type WalletSnapshot = SharedWalletSnapshot & {
+  backend?: WalletBackend;
+  nwcRelayHost?: string;
+  nwcMethods?: string[];
+  nwcLud16?: string;
+};
 export type WalletPreparedOperation = SharedWalletPreparedOperation;
 export type WalletMintInvoice = SharedWalletMintInvoice;
 export type WalletPaymentResult = SharedWalletPaymentResult;
@@ -62,6 +75,11 @@ export type WalletImportInput = {
   name?: string;
   kind?: WalletKind;
   secret: string;
+};
+
+export type WalletConnectNwcInput = {
+  name?: string;
+  uri: string;
 };
 
 export type WalletRestoreMintResult = {

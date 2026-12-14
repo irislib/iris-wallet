@@ -35,6 +35,9 @@ importers:
       nostr-social-graph:
         specifier: https://github.com/mmalmi/nostr-social-graph/releases/download/v4.4.2/nostr-social-graph-4.4.2.tgz
         version: https://github.com/mmalmi/nostr-social-graph/releases/download/v4.4.2/nostr-social-graph-4.4.2.tgz(typescript@5.9.3)
+      nostr-tools:
+        specifier: ^2.26.1
+        version: 2.26.1(typescript@5.9.3)
       qrcode:
         specifier: ^1.5.4
         version: 1.5.4

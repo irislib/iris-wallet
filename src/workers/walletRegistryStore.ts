@@ -17,15 +17,35 @@ const MAX_SETTLED_EXTERNAL_QUOTES = 5_000;
 
 type MetaRecord = { key: string; value: unknown };
 
-export type StoredWalletRecord = {
+export type CashuWalletRecord = {
   id: string;
   name: string;
   kind: WalletKind;
+  backend?: 'cashu';
   seed: Uint8Array;
   mnemonic: string | null;
   createdAt: number;
   updatedAt: number;
 };
+
+export type NwcWalletRecord = {
+  id: string;
+  name: string;
+  kind: 'custom';
+  backend: 'nwc';
+  nwcUri: string;
+  nwcRelayHost: string;
+  nwcMethods: string[];
+  nwcLud16?: string;
+  createdAt: number;
+  updatedAt: number;
+};
+
+export type StoredWalletRecord = CashuWalletRecord | NwcWalletRecord;
+
+export function isNwcWalletRecord(record: StoredWalletRecord): record is NwcWalletRecord {
+  return record.backend === 'nwc';
+}
 
 export type WalletPaymentIntent = {
   key: string;
@@ -124,23 +144,49 @@ function requestValue<T>(request: IDBRequest<T>): Promise<T> {
 
 function isStoredWalletRecord(value: unknown): value is StoredWalletRecord {
   if (!value || typeof value !== 'object') return false;
-  const record = value as Partial<StoredWalletRecord>;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.id !== 'string'
+    || typeof record.name !== 'string'
+    || typeof record.createdAt !== 'number'
+    || typeof record.updatedAt !== 'number'
+  ) {
+    return false;
+  }
+  if (record.backend === 'nwc') {
+    return (
+      typeof record.nwcUri === 'string'
+      && record.nwcUri.startsWith('nostr+walletconnect:')
+      && typeof record.nwcRelayHost === 'string'
+      && Array.isArray(record.nwcMethods)
+    );
+  }
   return (
-    typeof record.id === 'string'
-    && typeof record.name === 'string'
-    && (record.kind === 'main' || record.kind === 'routing' || record.kind === 'custom')
+    (record.kind === 'main' || record.kind === 'routing' || record.kind === 'custom')
     && record.seed instanceof Uint8Array
     && record.seed.byteLength === 64
-    && typeof record.createdAt === 'number'
-    && typeof record.updatedAt === 'number'
   );
 }
 
 function toSummary(record: StoredWalletRecord): WalletSummary {
+  if (isNwcWalletRecord(record)) {
+    return {
+      id: record.id,
+      name: record.name,
+      kind: record.kind,
+      backend: 'nwc',
+      nwcRelayHost: record.nwcRelayHost,
+      nwcMethods: [...record.nwcMethods],
+      ...(record.nwcLud16 ? { nwcLud16: record.nwcLud16 } : {}),
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+    };
+  }
   return {
     id: record.id,
     name: record.name,
     kind: record.kind,
+    backend: 'cashu',
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };
@@ -166,11 +212,21 @@ async function readOrInitRegistryInTx(store: IDBObjectStore): Promise<{
 }> {
   const existing = await requestValue<MetaRecord | undefined>(store.get(REGISTRY_KEY));
   const records: StoredWalletRecord[] = Array.isArray(existing?.value)
-    ? existing.value.filter(isStoredWalletRecord).map((entry) => ({
-      ...entry,
-      seed: new Uint8Array(entry.seed),
-      mnemonic: typeof entry.mnemonic === 'string' ? entry.mnemonic : null,
-    }))
+    ? existing.value.filter(isStoredWalletRecord).map((entry) => (
+      isNwcWalletRecord(entry)
+        ? {
+          ...entry,
+          kind: 'custom',
+          backend: 'nwc',
+          nwcMethods: entry.nwcMethods.filter((m): m is string => typeof m === 'string'),
+        }
+        : {
+          ...entry,
+          backend: 'cashu',
+          seed: new Uint8Array(entry.seed),
+          mnemonic: typeof entry.mnemonic === 'string' ? entry.mnemonic : null,
+        }
+    ))
     : [];
 
   let mutated = false;
@@ -257,6 +313,43 @@ export async function createWalletRecord(input: {
     };
     const next = [...records, created];
     store.put({ key: REGISTRY_KEY, value: next } satisfies MetaRecord);
+    await transactionDone(transaction);
+    requestDurableWalletStorage();
+    return created;
+  } finally {
+    database.close();
+  }
+}
+
+export async function createNwcWalletRecord(input: {
+  name?: string;
+  uri: string;
+  relayHost: string;
+  methods: string[];
+  lud16?: string;
+}): Promise<NwcWalletRecord> {
+  const database = await openDatabase();
+  try {
+    const transaction = database.transaction(STORE_NAME, 'readwrite');
+    const store = transaction.objectStore(STORE_NAME);
+    const { records } = await readOrInitRegistryInTx(store);
+    const name = normalizeSharedWalletName(input.name) ?? 'NWC Wallet';
+    const existingIds = new Set(records.map((entry) => entry.id));
+    const id = slugifyWalletId(name, existingIds);
+    const now = Date.now();
+    const created: NwcWalletRecord = {
+      id,
+      name,
+      kind: 'custom',
+      backend: 'nwc',
+      nwcUri: input.uri.trim(),
+      nwcRelayHost: input.relayHost,
+      nwcMethods: [...input.methods],
+      ...(input.lud16 ? { nwcLud16: input.lud16 } : {}),
+      createdAt: now,
+      updatedAt: now,
+    };
+    store.put({ key: REGISTRY_KEY, value: [...records, created] } satisfies MetaRecord);
     await transactionDone(transaction);
     requestDurableWalletStorage();
     return created;

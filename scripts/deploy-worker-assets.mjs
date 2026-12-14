@@ -16,11 +16,11 @@ export function parseArgs(argv) {
 }
 
 export function configFor(options) {
-  return buildWorkerAssetsConfig(appDir, options);
+  return buildWorkerAssetsConfig(appDir, options, { htmlHandling: 'none' });
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
-  runDeployWorkerAssetsCli({ appDir }).catch((error) => {
+  runDeployWorkerAssetsCli({ appDir, htmlHandling: 'none' }).catch((error) => {
     console.error(error instanceof Error ? error.message : error);
     process.exit(1);
   });

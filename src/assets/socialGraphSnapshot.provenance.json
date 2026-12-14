@@ -1,0 +1,55 @@
+{
+  "format": "iris-social/server-mobile-social-graph@1",
+  "root": "4523be58d395b1b196a9b8c82b038b6895cb02b683d0c253a955068dba1facd0",
+  "source": {
+    "kind": "server-mobile-v4",
+    "sha256": "0e4be0a5a3574943fe8e5eba74124b8cd8ebb2d81ffe7fd6cd782f0c7b75b83d",
+    "bytes": 1420532,
+    "capturedAt": "2026-12-08T13:39:05.000Z",
+    "manifestSha256": "54475d405c1dd8a42529be1f15e62852c7c45c36f2cbb6e56b9030aa2850f14b"
+  },
+  "crawl": {
+    "checkpointIsPartial": true,
+    "fullReconciliationAccepted": false
+  },
+  "caps": {
+    "bytes": 1500000,
+    "users": 30000,
+    "edges": 180000,
+    "frontierAuthors": 512
+  },
+  "snapshot": {
+    "users": 25805,
+    "identities": 26543,
+    "follows": 177710,
+    "mutes": 2290,
+    "sizeByDistance": {
+      "0": 1,
+      "1": 412,
+      "2": 21052,
+      "3": 4340
+    },
+    "sha256": "0e4be0a5a3574943fe8e5eba74124b8cd8ebb2d81ffe7fd6cd782f0c7b75b83d",
+    "bytes": 1420532,
+    "revisions": {
+      "follows": {
+        "ids": 548,
+        "complete": 365
+      },
+      "mutes": {
+        "ids": 1745,
+        "complete": 1557
+      }
+    },
+    "rootFollowRevision": {
+      "id": "bff73422a87ec8028b7b6140ebc409c0eec4a5a4907a8b7062819ee4a58ec42f",
+      "created_at": 1796505281,
+      "complete": true
+    }
+  },
+  "frontier": {
+    "sha256": "4a8b33ba45cab26384b7930f9d9446c977fde461c25543e58ae8917ceef289a7",
+    "bytes": 13184,
+    "authors": 412
+  }
+}

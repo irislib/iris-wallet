@@ -173,7 +173,9 @@ async function buildSnapshot(entry: WalletInstanceState, manager: Manager): Prom
     balances,
     mints: mints.map((mint) => ({
       url: mint.mintUrl,
-      name: mint.name || new URL(mint.mintUrl).hostname,
+      name:
+        (typeof mint.mintInfo?.name === 'string' && mint.mintInfo.name.trim())
+        || (mint.name && mint.name !== mint.mintUrl ? mint.name : new URL(mint.mintUrl).hostname),
       trusted: mint.trusted,
     })),
     history: history.map(projectHistory),

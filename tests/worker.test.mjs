@@ -39,6 +39,8 @@ test('/bridge sets explicit frame-ancestors, connect-src https: wss:, COEP requi
   const csp = res.headers.get('content-security-policy') ?? '';
   assert.match(csp, /frame-ancestors .*https:\/\/social\.iris\.to/);
   assert.match(csp, /connect-src https: wss:/);
+  assert.match(csp, /frame-src https:\/\/login\.iris\.to/);
+  assert.match(csp, /img-src 'self' data: blob:/);
   assert.match(csp, /worker-src 'self'/);
   assert.equal(res.headers.get('x-frame-options'), null);
   assert.equal(res.headers.get('cross-origin-embedder-policy'), 'require-corp');

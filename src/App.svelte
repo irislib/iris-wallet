@@ -21,6 +21,7 @@
   } from './lib/walletTypes';
   import { subscribeWalletSnapshots, walletTopLevelApi } from './lib/walletWorkerTransport';
   import { renderQrDataUrl } from './lib/qr';
+  import DiscoverMints from './components/DiscoverMints.svelte';
 
   export let embedded = false;
 
@@ -97,6 +98,8 @@
   let newMintUrl = '';
   let mintBusy = false;
   let restoringMintUrl = '';
+  let reviewRequest: { url: string; name?: string; nonce: number } | null = null;
+  let reviewNonce = 0;
 
   // Backup & multi-wallet state
   let backupSecret: WalletBackupSecret | null = null;
@@ -405,12 +408,13 @@
     }
   }
 
-  async function addMint(): Promise<void> {
-    if (!newMintUrl.trim()) return;
+  async function addMint(urlOverride?: string): Promise<void> {
+    const target = (urlOverride ?? newMintUrl).trim();
+    if (!target) return;
     mintBusy = true;
     try {
-      snapshot = await walletTopLevelApi.addMint(selectedWalletId, newMintUrl.trim());
-      newMintUrl = '';
+      snapshot = await walletTopLevelApi.addMint(selectedWalletId, target);
+      if (!urlOverride) newMintUrl = '';
       setNotice('ok', 'Mint added and trusted.');
     } catch (error) {
       setNotice('error', errorText(error));
@@ -774,9 +778,7 @@
       </form>
     </div>
 
-    {#if snapshot.mints.length === 0}
-      <div class="empty">No mints connected yet. Add an HTTPS Cashu mint above or receive an ecash token.</div>
-    {:else}
+    {#if snapshot.mints.length > 0}
       <div class="list" data-testid="wallet-mints-list">
         {#each snapshot.mints as mint (mint.url)}
           {@const bal = snapshot.balances.find((b) => b.mintUrl === mint.url)}
@@ -786,6 +788,13 @@
               <span class="row-sub">{mint.url} · {formatSats(bal?.spendableBits ?? 0)} sats</span>
             </div>
             <div class="row-end">
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                on:click={() => { reviewRequest = { url: mint.url, name: mint.name, nonce: ++reviewNonce }; }}
+              >
+                Review
+              </button>
               <button
                 type="button"
                 class="btn btn-secondary btn-sm"
@@ -807,6 +816,13 @@
         {/each}
       </div>
     {/if}
+
+    <DiscoverMints
+      existingMintUrls={snapshot.mints.map((m) => m.url)}
+      onAddMint={(url) => addMint(url)}
+      onNotice={(kind, text) => setNotice(kind, text)}
+      {reviewRequest}
+    />
   {:else if !isFramed}
     <section class="card" data-testid="backup-section">
       <h2 class="card-title">Recovery phrase — {snapshot.walletName}</h2>

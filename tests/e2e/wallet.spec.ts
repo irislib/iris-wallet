@@ -1,5 +1,10 @@
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { expect, test } from '@playwright/test';
+
+const provenance = JSON.parse(
+  readFileSync(new URL('../../src/assets/socialGraphSnapshot.provenance.json', import.meta.url), 'utf8'),
+) as { root: string };
 
 const mintUrl = 'http://cashu-release-fixture.localhost';
 // Generator G (private scalar 1): C_ = 1 * B_ = B_, unblinds to C = Y -> valid 1-sat proof with no network.
@@ -84,4 +89,100 @@ test('receives ecash token, persists across reload, reveals backup phrase, and s
   await expect(page.getByTestId('wallet-tab-backup')).toHaveCount(0);
   await expect(page.getByTestId('backup-reveal')).toHaveCount(0);
   await expect(page.getByTestId('embed-manage-link')).toHaveAttribute('href', /#backup$/);
+});
+
+test('discovers Web-of-Trust mints, discards unconnected spam, expands reviews, and adds a mint', async ({ page }) => {
+  const trustedMintUrl = 'https://trusted-wot.mint.example';
+  const spamMintUrl = 'https://unconnected-spam.mint.example';
+  const relayUrl = 'wss://mock-relay.example';
+  const connectedPubkey = provenance.root;
+  const unconnectedPubkey = 'f'.repeat(64);
+  const headers = {
+    'access-control-allow-origin': '*',
+    'access-control-allow-headers': 'content-type',
+  };
+
+  await page.addInitScript((relays) => {
+    (window as Window & { __IRIS_WALLET_RELAYS__?: string[] }).__IRIS_WALLET_RELAYS__ = relays;
+  }, [relayUrl]);
+
+  await page.context().route(`${trustedMintUrl}/**`, async (route) => {
+    const req = route.request();
+    const pathname = new URL(req.url()).pathname;
+    if (req.method() === 'OPTIONS') {
+      await route.fulfill({ status: 204, headers });
+      return;
+    }
+    if (pathname === '/v1/info') {
+      await route.fulfill({ json: { name: 'Trusted WoT Mint', pubkey: mintKey, nuts: {} }, headers });
+      return;
+    }
+    if (pathname === '/v1/keysets') {
+      await route.fulfill({ json: { keysets: [keyset] }, headers });
+      return;
+    }
+    if (pathname === '/v1/keys' || pathname === `/v1/keys/${keysetId}`) {
+      await route.fulfill({ json: { keysets: [{ ...keyset, keys: { 1: mintKey } }] }, headers });
+      return;
+    }
+    await route.fulfill({ status: 404, json: { detail: 'Unexpected route' }, headers });
+  });
+
+  await page.routeWebSocket(relayUrl, (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw)) as unknown[];
+      if (msg[0] !== 'REQ') return;
+      const subId = String(msg[1]);
+      const filter = (msg[2] ?? {}) as { kinds?: number[] };
+      const kinds = filter.kinds ?? [];
+      if (kinds.includes(38000)) {
+        ws.send(JSON.stringify(['EVENT', subId, {
+          id: '1'.repeat(64),
+          pubkey: connectedPubkey,
+          created_at: 1730000000,
+          kind: 38000,
+          tags: [['k', '38172'], ['u', trustedMintUrl, 'cashu']],
+          content: '[5/5] Instant melts and great uptime',
+        }]));
+        ws.send(JSON.stringify(['EVENT', subId, {
+          id: '2'.repeat(64),
+          pubkey: unconnectedPubkey,
+          created_at: 1730000001,
+          kind: 38000,
+          tags: [['k', '38172'], ['u', spamMintUrl, 'cashu']],
+          content: '[5/5] Totally legit spam mint',
+        }]));
+      }
+      if (kinds.includes(0)) {
+        ws.send(JSON.stringify(['EVENT', subId, {
+          id: '3'.repeat(64),
+          pubkey: connectedPubkey,
+          created_at: 1730000000,
+          kind: 0,
+          tags: [],
+          content: JSON.stringify({ display_name: 'Graph Root' }),
+        }]));
+      }
+      ws.send(JSON.stringify(['EOSE', subId]));
+    });
+  });
+
+  await page.goto('/');
+  await page.getByTestId('wallet-tab-mints').click();
+
+  const items = page.getByTestId('discover-mint-item');
+  await expect(items).toHaveCount(1, { timeout: 15_000 });
+  await expect(items.first()).toContainText('Trusted WoT Mint');
+  await expect(items.first()).toContainText('5.0');
+  await expect(page.getByTestId('discover-mints-list')).not.toContainText('unconnected-spam.mint.example');
+
+  // Expand connected review
+  await items.first().getByTestId('discover-mint-reviews-toggle').click();
+  await expect(page.getByTestId('discover-mint-reviews-list')).toContainText('Graph Root');
+  await expect(page.getByTestId('discover-mint-reviews-list')).toContainText('Instant melts and great uptime');
+
+  // Add discovered mint in one click
+  await items.first().getByTestId('discover-mint-add').click();
+  await expect(items.first().getByTestId('discover-mint-added')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('wallet-mints-list')).toContainText('Trusted WoT Mint');
 });

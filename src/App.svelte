@@ -1,7 +1,14 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import { parseBolt11Millisats } from '@iris/nostr-content/bolt11';
-  import { DEFAULT_SHARED_WALLET_ID, normalizeSharedWalletId } from '@iris/wallet';
+  import {
+    DEFAULT_SHARED_WALLET_ALLOWED_ORIGINS,
+    DEFAULT_SHARED_WALLET_ID,
+    getSharedWalletBackupUrl,
+    normalizeSharedWalletId,
+    normalizeSharedWalletOrigin,
+    SHARED_WALLET_PROTOCOL,
+  } from '@iris/wallet';
   import type {
     WalletBackupSecret,
     WalletKind,
@@ -14,6 +21,28 @@
   } from './lib/walletTypes';
   import { subscribeWalletSnapshots, walletTopLevelApi } from './lib/walletWorkerTransport';
   import { renderQrDataUrl } from './lib/qr';
+
+  export let embedded = false;
+
+  const isFramed = embedded || (typeof window !== 'undefined' && window.top !== window.self);
+  const allowedParentOrigins = new Set(DEFAULT_SHARED_WALLET_ALLOWED_ORIGINS.map(normalizeSharedWalletOrigin));
+
+  function resolveParentOrigin(): string | null {
+    if (!isFramed || typeof document === 'undefined' || !document.referrer) return null;
+    try {
+      const origin = normalizeSharedWalletOrigin(document.referrer);
+      return allowedParentOrigins.has(origin) ? origin : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function applyTheme(value: string | null): void {
+    if (typeof document === 'undefined') return;
+    if (value === 'dark' || value === 'light') {
+      document.documentElement.dataset.theme = value;
+    }
+  }
 
   const EMPTY_SNAPSHOT: WalletSnapshot = {
     walletId: DEFAULT_SHARED_WALLET_ID,
@@ -85,6 +114,7 @@
 
   $: activeWalletSummary = wallets.find((w) => w.id === selectedWalletId) ?? null;
   $: trustedMints = snapshot.mints.filter((m) => m.trusted);
+  $: backupDeepLink = getSharedWalletBackupUrl(selectedWalletId, typeof window !== 'undefined' ? window.location.origin : undefined);
   $: if (!receiveMintUrl && trustedMints.length > 0) receiveMintUrl = trustedMints[0].url;
   $: if (sendMintUrl && !snapshot.balances.some((b) => b.mintUrl === sendMintUrl)) sendMintUrl = '';
 
@@ -185,6 +215,15 @@
     if (nextId === DEFAULT_SHARED_WALLET_ID) url.searchParams.delete('wallet');
     else url.searchParams.set('wallet', nextId);
     window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+    if (isFramed) {
+      const parentOrigin = resolveParentOrigin();
+      if (parentOrigin) {
+        window.parent?.postMessage(
+          { protocol: SHARED_WALLET_PROTOCOL, type: 'wallet-selected', walletId: nextId },
+          parentOrigin,
+        );
+      }
+    }
     await loadWalletListAndSnapshot(nextId);
   }
 
@@ -428,6 +467,7 @@
   }
 
   async function revealBackup(): Promise<void> {
+    if (isFramed) return;
     backupBusy = true;
     try {
       backupSecret = await walletTopLevelApi.exportBackup(selectedWalletId);
@@ -508,7 +548,7 @@
 
   function applyHashRoute(): void {
     const hash = window.location.hash.replace(/^#\/?/, '').toLowerCase();
-    if (hash === 'backup' || hash === 'wallets') activeTab = 'backup';
+    if (!isFramed && (hash === 'backup' || hash === 'wallets')) activeTab = 'backup';
     else if (hash === 'mints') activeTab = 'mints';
   }
 
@@ -516,10 +556,29 @@
     const params = new URLSearchParams(window.location.search);
     const paramWallet = normalizeSharedWalletId(params.get('wallet'));
     if (paramWallet) selectedWalletId = paramWallet;
+    applyTheme(params.get('theme'));
     applyHashRoute();
 
     const onHashChange = () => applyHashRoute();
+    const onParentMessage = (event: MessageEvent) => {
+      if (!isFramed || event.source !== window.parent) return;
+      let origin: string;
+      try {
+        origin = normalizeSharedWalletOrigin(event.origin);
+      } catch {
+        return;
+      }
+      if (!allowedParentOrigins.has(origin)) return;
+      const data = event.data as { protocol?: string; type?: string; theme?: string; walletId?: string } | null;
+      if (!data || data.protocol !== SHARED_WALLET_PROTOCOL) return;
+      if (data.type === 'embed-theme') applyTheme(data.theme ?? null);
+      if (data.type === 'select-wallet' && data.walletId) {
+        const nextId = normalizeSharedWalletId(data.walletId);
+        if (nextId && nextId !== selectedWalletId) void switchWallet(nextId);
+      }
+    };
     window.addEventListener('hashchange', onHashChange);
+    if (isFramed) window.addEventListener('message', onParentMessage);
 
     unsubscribeSnapshots = subscribeWalletSnapshots((next) => {
       if (next.walletId === selectedWalletId) {
@@ -537,6 +596,7 @@
 
     return () => {
       window.removeEventListener('hashchange', onHashChange);
+      if (isFramed) window.removeEventListener('message', onParentMessage);
     };
   });
 
@@ -589,17 +649,30 @@
           <path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>
         </svg>
       </button>
-      <button
-        type="button"
-        class="icon-btn"
-        aria-label="Backup and wallets"
-        data-testid="wallet-backup-shortcut"
-        on:click={() => activeTab = 'backup'}
-      >
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
-          <path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v9.8z"/>
-        </svg>
-      </button>
+      {#if isFramed}
+        <a
+          href={backupDeepLink}
+          target="_blank"
+          rel="noopener noreferrer"
+          class="btn btn-secondary btn-sm"
+          style="text-decoration: none;"
+          data-testid="embed-manage-link"
+        >
+          Back up ↗
+        </a>
+      {:else}
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label="Backup and wallets"
+          data-testid="wallet-backup-shortcut"
+          on:click={() => activeTab = 'backup'}
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v9.8z"/>
+          </svg>
+        </button>
+      {/if}
     </div>
   </header>
 
@@ -647,9 +720,11 @@
     <button type="button" class="tab" class:active={activeTab === 'mints'} data-testid="wallet-tab-mints" on:click={() => activeTab = 'mints'}>
       Mints
     </button>
-    <button type="button" class="tab" class:active={activeTab === 'backup'} data-testid="wallet-tab-backup" on:click={() => activeTab = 'backup'}>
-      Wallets &amp; Backup
-    </button>
+    {#if !isFramed}
+      <button type="button" class="tab" class:active={activeTab === 'backup'} data-testid="wallet-tab-backup" on:click={() => activeTab = 'backup'}>
+        Wallets &amp; Backup
+      </button>
+    {/if}
   </nav>
 
   {#if activeTab === 'activity'}
@@ -732,7 +807,7 @@
         {/each}
       </div>
     {/if}
-  {:else}
+  {:else if !isFramed}
     <section class="card" data-testid="backup-section">
       <h2 class="card-title">Recovery phrase — {snapshot.walletName}</h2>
       <p class="card-copy">

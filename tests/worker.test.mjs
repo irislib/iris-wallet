@@ -46,6 +46,20 @@ test('/bridge sets explicit frame-ancestors, connect-src https: wss:, COEP requi
   assert.equal(res.headers.get('cache-control'), 'no-store');
 });
 
+test('/embed allows framing by allowlisted *.iris.to origins with COEP require-corp and CORP cross-origin', async () => {
+  const res = await worker.fetch(
+    new Request('https://wallet.iris.to/embed', { headers: { 'x-forwarded-proto': 'https' } }),
+    makeEnv({ '/embed.html': '<div id="app"></div>' }),
+  );
+  assert.equal(res.status, 200);
+  const csp = res.headers.get('content-security-policy') ?? '';
+  assert.match(csp, /frame-ancestors .*https:\/\/video\.iris\.to/);
+  assert.match(csp, /frame-ancestors .*https:\/\/nostreddit\.iris\.to/);
+  assert.equal(res.headers.get('x-frame-options'), null);
+  assert.equal(res.headers.get('cross-origin-embedder-policy'), 'require-corp');
+  assert.equal(res.headers.get('cross-origin-resource-policy'), 'cross-origin');
+});
+
 test('/ wallet page forbids framing and sets COOP same-origin', async () => {
   const res = await worker.fetch(
     new Request('https://wallet.iris.to/', { headers: { 'x-forwarded-proto': 'https' } }),

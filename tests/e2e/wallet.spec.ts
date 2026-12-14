@@ -76,4 +76,12 @@ test('receives ecash token, persists across reload, reveals backup phrase, and s
   // Switch back to Main Wallet and confirm 1 sat is still there.
   await page.getByTestId('wallet-selector').selectOption('default');
   await expect.poll(displayedSats).toBe('1');
+
+  // Verify /embed shows balance + Receive/Send + Back up link, and NEVER exposes seed reveal UI.
+  await page.goto('/embed.html?theme=dark#backup');
+  await expect.poll(displayedSats).toBe('1');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await expect(page.getByTestId('wallet-tab-backup')).toHaveCount(0);
+  await expect(page.getByTestId('backup-reveal')).toHaveCount(0);
+  await expect(page.getByTestId('embed-manage-link')).toHaveAttribute('href', /#backup$/);
 });

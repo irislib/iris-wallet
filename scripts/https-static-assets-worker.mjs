@@ -100,6 +100,20 @@ export default {
       ]);
     }
 
+    if (url.pathname === '/embed' || url.pathname === '/embed.html') {
+      const assetUrl = new URL('/embed.html', url.origin);
+      const response = await env.ASSETS.fetch(new Request(assetUrl, request));
+      const ancestors = resolveAllowedFrameAncestors(env).join(' ');
+      return withHeaders(response, [
+        ...COMMON_HEADERS,
+        ['content-security-policy', buildCsp(ancestors)],
+        ['x-frame-options', null],
+        ['cross-origin-embedder-policy', 'require-corp'],
+        ['cross-origin-resource-policy', 'cross-origin'],
+        ['cache-control', 'no-store'],
+      ]);
+    }
+
     if (url.pathname === '/' || url.pathname === '/index.html') {
       const assetUrl = new URL('/index.html', url.origin);
       const response = await env.ASSETS.fetch(new Request(assetUrl, request));

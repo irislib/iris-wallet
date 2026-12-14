@@ -31,6 +31,7 @@ export default defineConfig({
       input: {
         index: resolve(rootDir, 'index.html'),
         bridge: resolve(rootDir, 'bridge.html'),
+        embed: resolve(rootDir, 'embed.html'),
       },
     },
   },

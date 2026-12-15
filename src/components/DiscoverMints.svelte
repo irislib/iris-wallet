@@ -3,6 +3,7 @@
   import type {
     ActiveNostrIdentity,
     DiscoveredMint,
+    MintDiscoveryProgress,
     RankedMintDiscoveryResult,
   } from '../lib/mintDiscovery';
 
@@ -14,6 +15,9 @@
   let loading = false;
   let errorMessage = '';
   let result: RankedMintDiscoveryResult | null = null;
+  let progress: MintDiscoveryProgress | null = null;
+  let nowMs = Date.now();
+  let progressTick: ReturnType<typeof setInterval> | null = null;
   let showAll = false;
   let addingUrl = '';
   let expandedReviewsUrl = '';
@@ -25,15 +29,61 @@
   let reviewRating = 5;
   let reviewComment = '';
   let reviewBusy = false;
+  let reviewError = '';
   let lastReviewNonce = 0;
 
   let abortController: AbortController | null = null;
 
   $: existingNormalized = new Set(existingMintUrls.map((u) => u.replace(/\/+$/, '').toLowerCase()));
   $: allMints = result?.mints ?? [];
-  $: healthyMints = allMints.filter((m) => !m.unreachable);
+  $: healthyMints = allMints.filter((m) => !m.unreachable && !m.depositsDisabled);
   $: displayPool = healthyMints.length > 0 ? healthyMints : allMints;
   $: visibleMints = showAll ? displayPool : displayPool.slice(0, 10);
+  $: remainingSeconds = progress?.timeoutAtMs
+    ? Math.max(0, Math.ceil((progress.timeoutAtMs - nowMs) / 1000))
+    : null;
+  $: countdownLabel = remainingSeconds === null ? '' : remainingSeconds > 0 ? `${remainingSeconds}s` : '<1s';
+  $: progressPercent = computeProgressPercent(progress, nowMs);
+  $: progressLabel = formatProgressLabel(progress);
+
+  function computeProgressPercent(current: MintDiscoveryProgress | null, now: number): number {
+    if (!current) return 6;
+    let frac = current.progress;
+    if (current.timeoutAtMs && current.timeoutAtMs > current.startedAtMs) {
+      const elapsed = Math.max(0, Math.min(1, (now - current.startedAtMs) / (current.timeoutAtMs - current.startedAtMs)));
+      if (current.phase === 'loading-graph') {
+        frac = Math.max(frac, 0.06 + 0.09 * elapsed);
+      } else if (current.phase === 'querying-relays') {
+        frac = Math.max(frac, 0.16 + 0.42 * elapsed);
+      } else if (current.phase === 'checking-mints') {
+        frac = Math.max(frac, 0.62 + 0.34 * elapsed);
+      }
+    }
+    return Math.max(4, Math.min(100, Math.round(frac * 100)));
+  }
+
+  function formatProgressLabel(current: MintDiscoveryProgress | null): string {
+    if (!current) return 'Discovering mints…';
+    if ((current.phase === 'querying-relays' || current.phase === 'checking-mints') && current.total > 0) {
+      return `${current.label} (${current.completed}/${current.total})`;
+    }
+    return `${current.label}…`;
+  }
+
+  function startProgressTick(): void {
+    stopProgressTick();
+    nowMs = Date.now();
+    progressTick = setInterval(() => {
+      nowMs = Date.now();
+    }, 150);
+  }
+
+  function stopProgressTick(): void {
+    if (progressTick) {
+      clearInterval(progressTick);
+      progressTick = null;
+    }
+  }
 
   $: if (reviewRequest && reviewRequest.nonce !== lastReviewNonce) {
     lastReviewNonce = reviewRequest.nonce;
@@ -83,6 +133,17 @@
     abortController = controller;
     loading = true;
     errorMessage = '';
+    const startedAt = Date.now();
+    progress = {
+      phase: 'loading-graph',
+      progress: 0.06,
+      completed: 0,
+      total: 1,
+      startedAtMs: startedAt,
+      timeoutAtMs: startedAt + 2_500,
+      label: 'Loading Web of Trust',
+    };
+    startProgressTick();
 
     try {
       const mod = await import('../lib/mintDiscovery');
@@ -93,6 +154,12 @@
       const finalResult = await mod.discoverRecommendedMints({
         forceRefresh,
         signal: controller.signal,
+        onProgress: (next) => {
+          if (!controller.signal.aborted) {
+            progress = next;
+            nowMs = Date.now();
+          }
+        },
         onUpdate: (next) => {
           if (!controller.signal.aborted) {
             result = next;
@@ -109,6 +176,8 @@
     } finally {
       if (!controller.signal.aborted) {
         loading = false;
+        progress = null;
+        stopProgressTick();
       }
     }
   }
@@ -126,10 +195,12 @@
     reviewModalMint = mint;
     reviewRating = 5;
     reviewComment = '';
+    reviewError = '';
   }
 
   async function submitReview(): Promise<void> {
     if (!reviewModalMint) return;
+    reviewError = '';
     reviewBusy = true;
     try {
       const mod = await import('../lib/mintDiscovery');
@@ -145,7 +216,7 @@
       onNotice('ok', `Published ${reviewRating}/5 review to ${res.publishedRelays} ${res.publishedRelays === 1 ? 'relay' : 'relays'}.`);
       reviewModalMint = null;
     } catch (error) {
-      onNotice('error', error instanceof Error ? error.message : String(error));
+      reviewError = error instanceof Error ? error.message : String(error);
     } finally {
       reviewBusy = false;
     }
@@ -157,6 +228,7 @@
 
   onDestroy(() => {
     abortController?.abort();
+    stopProgressTick();
   });
 </script>
 
@@ -186,13 +258,32 @@
     </button>
   </div>
 
+  {#if loading}
+    <div class="discover-progress" role="status" aria-live="polite" data-testid="discover-mints-progress">
+      <div class="discover-progress-row">
+        <span class="discover-progress-label" data-testid="discover-mints-progress-label">{progressLabel}</span>
+        {#if countdownLabel}
+          <span class="discover-progress-countdown" data-testid="discover-mints-countdown">{countdownLabel}</span>
+        {/if}
+      </div>
+      <div
+        class="discover-progress-track"
+        role="progressbar"
+        aria-label="Mint discovery progress"
+        aria-valuemin="0"
+        aria-valuemax="100"
+        aria-valuenow={progressPercent}
+      >
+        <div class="discover-progress-fill" style="width: {progressPercent}%"></div>
+      </div>
+    </div>
+  {/if}
+
   {#if errorMessage}
     <div class="notice error" data-testid="discover-mints-error">{errorMessage}</div>
-  {:else if loading && visibleMints.length === 0}
-    <div class="empty" data-testid="discover-mints-loading">Discovering mints from your Web of Trust…</div>
-  {:else if visibleMints.length === 0}
+  {:else if !loading && visibleMints.length === 0}
     <div class="empty" data-testid="discover-mints-empty">No mint recommendations found in your Web of Trust yet.</div>
-  {:else}
+  {:else if visibleMints.length > 0}
     <div class="list" data-testid="discover-mints-list">
       {#each visibleMints as mint (mint.url)}
         {@const added = existingNormalized.has(mint.url.replace(/\/+$/, '').toLowerCase())}
@@ -210,6 +301,9 @@
             <div class="row-main">
               <div class="mint-title-line">
                 <span class="row-title">{mint.name}</span>
+                {#if mint.depositsDisabled}
+                  <span class="badge danger" data-testid="discover-mint-disabled">Deposits off</span>
+                {/if}
                 {#if mint.warning}
                   <span class="badge danger" data-testid="discover-mint-warning">Low rating</span>
                 {/if}
@@ -269,6 +363,10 @@
               {/if}
             </div>
           </div>
+
+          {#if mint.depositsDisabled && mint.motd}
+            <span class="mint-motd">{mint.motd}</span>
+          {/if}
 
           {#if expanded && mint.reviews.length > 0}
             <div class="review-list" data-testid="discover-mint-reviews-list">
@@ -349,6 +447,10 @@
           bind:value={reviewComment}
         ></textarea>
       </div>
+
+      {#if reviewError}
+        <div class="notice error" role="alert" data-testid="review-modal-error">{reviewError}</div>
+      {/if}
 
       <button
         type="button"

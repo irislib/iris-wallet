@@ -2,6 +2,7 @@ import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
   testDir: './tests/e2e',
+  testIgnore: process.env.IRIS_MINT_INTEGRATION_URL ? [] : ['**/mint-integration.spec.ts'],
   timeout: 45_000,
   fullyParallel: false,
   workers: 1,

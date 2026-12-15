@@ -499,6 +499,19 @@ button:disabled {
   border: 1px solid var(--border);
 }
 
+.row-stack {
+  display: grid;
+  gap: 8px;
+}
+
+.row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
 .row-main {
   min-width: 0;
   display: grid;
@@ -875,4 +888,55 @@ button:disabled {
 
 .star-btn.selected {
   color: var(--warn);
+}
+
+.mint-motd {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--err);
+  white-space: normal;
+  word-break: break-word;
+}
+
+.discover-progress {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.discover-progress-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.discover-progress-label {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.discover-progress-countdown {
+  color: var(--muted);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.discover-progress-track {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.discover-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent-grad);
+  transition: width 0.18s ease-out;
 }

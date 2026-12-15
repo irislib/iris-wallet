@@ -3,6 +3,7 @@ import { encodeNpub } from '@iris/nostr-content';
 import { SocialGraph } from 'nostr-social-graph';
 import socialGraphBinUrl from '../assets/socialGraph.bin?url';
 import provenance from '../assets/socialGraphSnapshot.provenance.json';
+import { getMintCapabilitySummary } from './mintCapabilities';
 import {
   buildMintReviewTemplate,
   buildMintTrustContext,
@@ -30,11 +31,34 @@ export interface ActiveNostrIdentity {
   source: 'shared-login' | 'extension';
 }
 
+export type MintDiscoveryPhase =
+  | 'loading-graph'
+  | 'querying-relays'
+  | 'checking-mints'
+  | 'done';
+
+export interface MintDiscoveryProgress {
+  phase: MintDiscoveryPhase;
+  /** 0..1 overall completion estimate */
+  progress: number;
+  /** Completed items in the active phase */
+  completed: number;
+  /** Total items in the active phase */
+  total: number;
+  /** Epoch ms when the active phase began */
+  startedAtMs: number;
+  /** Epoch ms when the active phase's timeout expires (null when done/cached) */
+  timeoutAtMs: number | null;
+  /** Human-readable phase description */
+  label: string;
+}
+
 export interface DiscoverMintsOptions {
   relays?: readonly string[];
   signal?: AbortSignal;
   forceRefresh?: boolean;
   onUpdate?: (result: RankedMintDiscoveryResult) => void;
+  onProgress?: (progress: MintDiscoveryProgress) => void;
 }
 
 const HTTP_INFO_TTL_SECONDS = 3600;
@@ -228,10 +252,18 @@ async function queryRelays(
   filters: readonly Record<string, unknown>[],
   timeoutMs: number,
   signal?: AbortSignal,
+  onRelayDone?: (completed: number, total: number) => void,
 ): Promise<RawNostrEvent[]> {
   if (relays.length === 0 || filters.length === 0) return [];
+  let completed = 0;
   const perRelay = await Promise.all(
-    relays.map((relay) => querySingleRelay(relay, filters, timeoutMs, signal)),
+    relays.map((relay) =>
+      querySingleRelay(relay, filters, timeoutMs, signal).then((result) => {
+        completed += 1;
+        onRelayDone?.(completed, relays.length);
+        return result;
+      }),
+    ),
   );
   const deduped = new Map<string, RawNostrEvent>();
   for (const list of perRelay) {
@@ -375,12 +407,16 @@ async function fetchSingleMintHttpInfo(url: string, signal?: AbortSignal): Promi
     }
     const data = (await response.json()) as Record<string, unknown>;
     const nuts = data.nuts && typeof data.nuts === 'object' ? Object.keys(data.nuts as Record<string, unknown>) : undefined;
+    const capabilities = getMintCapabilitySummary(data);
     const info: MintHttpInfo = {
       name: typeof data.name === 'string' && data.name.trim() ? data.name.trim() : undefined,
       description: typeof data.description === 'string' && data.description.trim() ? data.description.trim() : undefined,
+      motd: capabilities.motd,
       pubkey: typeof data.pubkey === 'string' && data.pubkey.trim() ? data.pubkey.trim() : undefined,
       version: typeof data.version === 'string' && data.version.trim() ? data.version.trim() : undefined,
       nuts,
+      depositsDisabled: capabilities.depositsDisabled,
+      withdrawalsDisabled: capabilities.withdrawalsDisabled,
       error: false,
       fetchedAt: nowSec,
     };
@@ -451,6 +487,23 @@ export async function discoverRecommendedMints(
   options: DiscoverMintsOptions = {},
 ): Promise<RankedMintDiscoveryResult> {
   const relays = resolveDiscoveryRelays(options.relays);
+  const emitProgress = (next: MintDiscoveryProgress): void => {
+    if (!options.signal?.aborted) {
+      options.onProgress?.(next);
+    }
+  };
+
+  const graphStartedAt = Date.now();
+  emitProgress({
+    phase: 'loading-graph',
+    progress: 0.06,
+    completed: 0,
+    total: 1,
+    startedAtMs: graphStartedAt,
+    timeoutAtMs: cachedTrust ? null : graphStartedAt + VIEWER_GRAPH_TIMEOUT_MS,
+    label: 'Loading Web of Trust',
+  });
+
   const identity = await detectActiveNostrIdentity();
   const viewerPubkey = identity?.pubkey ?? null;
   const trust = await loadTrustContext(viewerPubkey, relays, options.signal);
@@ -459,6 +512,18 @@ export async function discoverRecommendedMints(
   const stale = options.forceRefresh || now - cachedLastFetchedAt > 120_000 || (cachedReviews.length === 0 && cachedNutzapLists.length === 0);
 
   if (stale) {
+    const relayStartedAt = Date.now();
+    const relayTimeoutAt = relayStartedAt + RELAY_QUERY_TIMEOUT_MS;
+    emitProgress({
+      phase: 'querying-relays',
+      progress: 0.16,
+      completed: 0,
+      total: relays.length,
+      startedAtMs: relayStartedAt,
+      timeoutAtMs: relayTimeoutAt,
+      label: 'Querying Nostr relays',
+    });
+
     const topAuthors = trust.topAuthors(600);
     const filters: Record<string, unknown>[] = [
       { kinds: [38000], '#k': ['38172'], limit: 500 },
@@ -472,7 +537,23 @@ export async function discoverRecommendedMints(
       }
     }
 
-    const events = await queryRelays(relays, filters, RELAY_QUERY_TIMEOUT_MS, options.signal);
+    const events = await queryRelays(
+      relays,
+      filters,
+      RELAY_QUERY_TIMEOUT_MS,
+      options.signal,
+      (completed, total) => {
+        emitProgress({
+          phase: 'querying-relays',
+          progress: 0.16 + 0.44 * (total > 0 ? completed / total : 1),
+          completed,
+          total,
+          startedAtMs: relayStartedAt,
+          timeoutAtMs: relayTimeoutAt,
+          label: 'Querying Nostr relays',
+        });
+      },
+    );
     const reviews: RawNostrEvent[] = [];
     const nutzaps: RawNostrEvent[] = [];
     const announcements: RawNostrEvent[] = [];
@@ -497,29 +578,72 @@ export async function discoverRecommendedMints(
 
   // Concurrently enrich top mints with /v1/info (bounded concurrency 6) and reviewer names
   const probeQueue = topMints.map((m) => m.url);
-  let cursor = 0;
-  const probeWorkers = Array.from({ length: Math.min(6, probeQueue.length) }, async () => {
-    while (!options.signal?.aborted) {
-      const idx = cursor++;
-      if (idx >= probeQueue.length) break;
-      await fetchSingleMintHttpInfo(probeQueue[idx]!, options.signal);
-      if (!options.signal?.aborted) {
+  if (probeQueue.length > 0) {
+    const probeStartedAt = Date.now();
+    const nowSec = Math.floor(probeStartedAt / 1000);
+    const uncachedCount = probeQueue.filter((url) => {
+      const existing = httpInfoCache.get(url);
+      return !(existing && existing.fetchedAt && nowSec - existing.fetchedAt < HTTP_INFO_TTL_SECONDS);
+    }).length;
+    const concurrency = Math.min(6, probeQueue.length);
+    const probeTimeoutMs = uncachedCount > 0 ? Math.ceil(uncachedCount / concurrency) * 5_000 : 0;
+    const probeTimeoutAt = probeTimeoutMs > 0 ? probeStartedAt + probeTimeoutMs : null;
+
+    emitProgress({
+      phase: 'checking-mints',
+      progress: 0.62,
+      completed: 0,
+      total: probeQueue.length,
+      startedAtMs: probeStartedAt,
+      timeoutAtMs: probeTimeoutAt,
+      label: 'Checking mints',
+    });
+
+    let cursor = 0;
+    let probedCount = 0;
+    const probeWorkers = Array.from({ length: concurrency }, async () => {
+      while (!options.signal?.aborted) {
+        const idx = cursor++;
+        if (idx >= probeQueue.length) break;
+        await fetchSingleMintHttpInfo(probeQueue[idx]!, options.signal);
+        probedCount += 1;
+        if (!options.signal?.aborted) {
+          ranked = buildRankedSnapshot(trust);
+          options.onUpdate?.(ranked);
+          emitProgress({
+            phase: 'checking-mints',
+            progress: 0.62 + 0.36 * (probedCount / probeQueue.length),
+            completed: probedCount,
+            total: probeQueue.length,
+            startedAtMs: probeStartedAt,
+            timeoutAtMs: probeTimeoutAt,
+            label: 'Checking mints',
+          });
+        }
+      }
+    });
+
+    const profileTask = fetchReviewerProfiles(relays, reviewerPubkeys, options.signal).then((changed) => {
+      if (changed && !options.signal?.aborted) {
         ranked = buildRankedSnapshot(trust);
         options.onUpdate?.(ranked);
       }
-    }
-  });
+    });
 
-  const profileTask = fetchReviewerProfiles(relays, reviewerPubkeys, options.signal).then((changed) => {
-    if (changed && !options.signal?.aborted) {
-      ranked = buildRankedSnapshot(trust);
-      options.onUpdate?.(ranked);
-    }
-  });
+    await Promise.allSettled([...probeWorkers, profileTask]);
+  }
 
-  await Promise.allSettled([...probeWorkers, profileTask]);
   ranked = buildRankedSnapshot(trust);
   options.onUpdate?.(ranked);
+  emitProgress({
+    phase: 'done',
+    progress: 1,
+    completed: probeQueue.length,
+    total: probeQueue.length,
+    startedAtMs: Date.now(),
+    timeoutAtMs: null,
+    label: 'Done',
+  });
   return ranked;
 }
 

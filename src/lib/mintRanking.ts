@@ -43,10 +43,13 @@ export interface ReviewerProfile {
 export interface MintHttpInfo {
   name?: string;
   description?: string;
+  motd?: string;
   pubkey?: string;
   iconUrl?: string;
   version?: string;
   nuts?: string[];
+  depositsDisabled?: boolean;
+  withdrawalsDisabled?: boolean;
   error?: boolean;
   fetchedAt?: number;
 }
@@ -66,6 +69,7 @@ export interface DiscoveredMint {
   url: string;
   name: string;
   description?: string;
+  motd?: string;
   pubkey?: string;
   iconUrl?: string;
   score: number;
@@ -76,6 +80,8 @@ export interface DiscoveredMint {
   minDistance: number;
   warning: boolean;
   unreachable: boolean;
+  depositsDisabled: boolean;
+  withdrawalsDisabled: boolean;
   infoLoaded: boolean;
   reviews: DiscoveredMintReview[];
 }
@@ -602,6 +608,7 @@ export function rankDiscoveredMints(input: {
       url: bucket.url,
       name: httpInfo?.name?.trim() || announcement?.name || mintHostLabel(bucket.url),
       description: httpInfo?.description?.trim() || announcement?.description,
+      motd: httpInfo?.motd,
       pubkey: httpInfo?.pubkey || announcement?.pubkey,
       iconUrl: httpInfo?.iconUrl,
       score,
@@ -612,6 +619,8 @@ export function rankDiscoveredMints(input: {
       minDistance: Number.isFinite(minDistance) ? minDistance : 99,
       warning,
       unreachable: Boolean(httpInfo?.error),
+      depositsDisabled: Boolean(httpInfo?.depositsDisabled),
+      withdrawalsDisabled: Boolean(httpInfo?.withdrawalsDisabled),
       infoLoaded: Boolean(httpInfo),
       reviews,
     });
@@ -619,6 +628,7 @@ export function rankDiscoveredMints(input: {
 
   mints.sort((a, b) => {
     if (a.unreachable !== b.unreachable) return a.unreachable ? 1 : -1;
+    if (a.depositsDisabled !== b.depositsDisabled) return a.depositsDisabled ? 1 : -1;
     if (Math.abs(b.score - a.score) > 1e-9) return b.score - a.score;
     const ratingDiff = (b.weightedRating ?? 0) - (a.weightedRating ?? 0);
     if (Math.abs(ratingDiff) > 1e-9) return ratingDiff;

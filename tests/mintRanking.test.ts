@@ -273,6 +273,43 @@ describe('mintRanking PPR social graph & strict exclusion', () => {
     expect(result.mints[0]!.score).toBeGreaterThan(result.mints[1]!.score * 3);
   });
 
+  it('sinks deposits-disabled mints below healthy mints and preserves MOTD', () => {
+    const graph = createFixtureGraph();
+    const trust = buildMintTrustContext(graph, ROOT);
+    const httpInfoByUrl = new Map<string, MintHttpInfo>([
+      ['https://closing.mint.example', {
+        name: 'Coinos',
+        depositsDisabled: true,
+        withdrawalsDisabled: true,
+        motd: 'This mint is closing.',
+        error: false,
+      }],
+      ['https://healthy.mint.example', { name: 'Healthy', depositsDisabled: false, error: false }],
+      ['https://offline.mint.example', { error: true }],
+    ]);
+
+    const result = rankDiscoveredMints({
+      trust,
+      httpInfoByUrl,
+      reviews: [
+        makeReview('r-close-1', FRIEND_A, 'https://closing.mint.example', '[5/5] Historically great'),
+        makeReview('r-close-2', FRIEND_B, 'https://closing.mint.example', '[5/5] Historically great'),
+        makeReview('r-ok', FOF_GOOD, 'https://healthy.mint.example', '[5/5] Active'),
+        makeReview('r-off', FRIEND_C, 'https://offline.mint.example', '[5/5] Offline'),
+      ],
+      nutzapLists: [],
+    });
+
+    expect(result.mints.map((m) => m.url)).toEqual([
+      'https://healthy.mint.example',
+      'https://closing.mint.example',
+      'https://offline.mint.example',
+    ]);
+    expect(result.mints[1]!.depositsDisabled).toBe(true);
+    expect(result.mints[1]!.withdrawalsDisabled).toBe(true);
+    expect(result.mints[1]!.motd).toBe('This mint is closing.');
+  });
+
   it('falls back cleanly to public graph root when viewer is unknown or has no follows', () => {
     const graph = createFixtureGraph();
     const stranger = hexKey('9');

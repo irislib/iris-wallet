@@ -101,8 +101,9 @@ test('receives ecash token, persists across reload, reveals backup phrase, and s
   await expect(page.getByTestId('embed-manage-link')).toHaveAttribute('href', /#backup$/);
 });
 
-test('discovers Web-of-Trust mints, discards unconnected spam, expands reviews, and adds a mint', async ({ page }) => {
+test('discovers Web-of-Trust mints with progress/countdown, filters closing mints and spam, expands reviews, and adds a mint', async ({ page }) => {
   const trustedMintUrl = 'https://trusted-wot.mint.example';
+  const closingMintUrl = 'https://closing-coinos.mint.example';
   const spamMintUrl = 'https://unconnected-spam.mint.example';
   const relayUrl = 'wss://mock-relay.example';
   const connectedPubkey = provenance.root;
@@ -124,7 +125,18 @@ test('discovers Web-of-Trust mints, discards unconnected spam, expands reviews, 
       return;
     }
     if (pathname === '/v1/info') {
-      await route.fulfill({ json: { name: 'Trusted WoT Mint', pubkey: mintKey, nuts: {} }, headers });
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      await route.fulfill({
+        json: {
+          name: 'Trusted WoT Mint',
+          pubkey: mintKey,
+          nuts: {
+            '4': { methods: [{ method: 'bolt11', unit: 'sat' }], disabled: false },
+            '5': { methods: [{ method: 'bolt11', unit: 'sat' }], disabled: false },
+          },
+        },
+        headers,
+      });
       return;
     }
     if (pathname === '/v1/keysets') {
@@ -138,6 +150,32 @@ test('discovers Web-of-Trust mints, discards unconnected spam, expands reviews, 
     await route.fulfill({ status: 404, json: { detail: 'Unexpected route' }, headers });
   });
 
+  await page.context().route(`${closingMintUrl}/**`, async (route) => {
+    const req = route.request();
+    const pathname = new URL(req.url()).pathname;
+    if (req.method() === 'OPTIONS') {
+      await route.fulfill({ status: 204, headers });
+      return;
+    }
+    if (pathname === '/v1/info') {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      await route.fulfill({
+        json: {
+          name: 'Closing Mint',
+          pubkey: '03'.padEnd(66, 'a'),
+          motd: 'This mint is closing. Deposits and Lightning withdrawals are off.',
+          nuts: {
+            '4': { methods: [], disabled: true },
+            '5': { methods: [], disabled: true },
+          },
+        },
+        headers,
+      });
+      return;
+    }
+    await route.fulfill({ status: 404, json: { detail: 'Unexpected route' }, headers });
+  });
+
   await page.routeWebSocket(relayUrl, (ws) => {
     ws.onMessage((raw) => {
       const msg = JSON.parse(String(raw)) as unknown[];
@@ -145,46 +183,65 @@ test('discovers Web-of-Trust mints, discards unconnected spam, expands reviews, 
       const subId = String(msg[1]);
       const filter = (msg[2] ?? {}) as { kinds?: number[] };
       const kinds = filter.kinds ?? [];
-      if (kinds.includes(38000)) {
-        ws.send(JSON.stringify(['EVENT', subId, {
-          id: '1'.repeat(64),
-          pubkey: connectedPubkey,
-          created_at: 1730000000,
-          kind: 38000,
-          tags: [['k', '38172'], ['u', trustedMintUrl, 'cashu']],
-          content: '[5/5] Instant melts and great uptime',
-        }]));
-        ws.send(JSON.stringify(['EVENT', subId, {
-          id: '2'.repeat(64),
-          pubkey: unconnectedPubkey,
-          created_at: 1730000001,
-          kind: 38000,
-          tags: [['k', '38172'], ['u', spamMintUrl, 'cashu']],
-          content: '[5/5] Totally legit spam mint',
-        }]));
-      }
-      if (kinds.includes(0)) {
-        ws.send(JSON.stringify(['EVENT', subId, {
-          id: '3'.repeat(64),
-          pubkey: connectedPubkey,
-          created_at: 1730000000,
-          kind: 0,
-          tags: [],
-          content: JSON.stringify({ display_name: 'Graph Root' }),
-        }]));
-      }
-      ws.send(JSON.stringify(['EOSE', subId]));
+      setTimeout(() => {
+        if (kinds.includes(38000)) {
+          ws.send(JSON.stringify(['EVENT', subId, {
+            id: '1'.repeat(64),
+            pubkey: connectedPubkey,
+            created_at: 1730000000,
+            kind: 38000,
+            tags: [['k', '38172'], ['u', trustedMintUrl, 'cashu']],
+            content: '[5/5] Instant melts and great uptime',
+          }]));
+          ws.send(JSON.stringify(['EVENT', subId, {
+            id: '4'.repeat(64),
+            pubkey: connectedPubkey,
+            created_at: 1730000002,
+            kind: 38000,
+            tags: [['k', '38172'], ['u', closingMintUrl, 'cashu']],
+            content: '[5/5] Used to be great before shutting down',
+          }]));
+          ws.send(JSON.stringify(['EVENT', subId, {
+            id: '2'.repeat(64),
+            pubkey: unconnectedPubkey,
+            created_at: 1730000001,
+            kind: 38000,
+            tags: [['k', '38172'], ['u', spamMintUrl, 'cashu']],
+            content: '[5/5] Totally legit spam mint',
+          }]));
+        }
+        if (kinds.includes(0)) {
+          ws.send(JSON.stringify(['EVENT', subId, {
+            id: '3'.repeat(64),
+            pubkey: connectedPubkey,
+            created_at: 1730000000,
+            kind: 0,
+            tags: [],
+            content: JSON.stringify({ display_name: 'Graph Root' }),
+          }]));
+        }
+        ws.send(JSON.stringify(['EOSE', subId]));
+      }, 300);
     });
   });
 
   await page.goto('/');
   await page.getByTestId('wallet-tab-mints').click();
 
+  // Progress indicator and live countdown appear during discovery
+  const progressBox = page.getByTestId('discover-mints-progress');
+  await expect(progressBox).toBeVisible({ timeout: 10_000 });
+  await expect(progressBox.getByRole('progressbar')).toBeVisible();
+  await expect(page.getByTestId('discover-mints-countdown')).toHaveText(/\d+s|<1s/);
+
+  // Once probing finishes, progress hides and only the healthy mint remains recommended
+  await expect(progressBox).toHaveCount(0, { timeout: 15_000 });
   const items = page.getByTestId('discover-mint-item');
   await expect(items).toHaveCount(1, { timeout: 15_000 });
   await expect(items.first()).toContainText('Trusted WoT Mint');
   await expect(items.first()).toContainText('5.0');
   await expect(page.getByTestId('discover-mints-list')).not.toContainText('unconnected-spam.mint.example');
+  await expect(page.getByTestId('discover-mints-list')).not.toContainText('closing-coinos.mint.example');
 
   // Expand connected review
   await items.first().getByTestId('discover-mint-reviews-toggle').click();
@@ -457,4 +514,327 @@ test('connects an NWC wallet, views balance/history, creates and pays Lightning 
   } finally {
     await relay.close();
   }
+});
+
+test('Cashu Lightning receive/send, ecash send/reclaim, and visible modal errors for disabled or failing mints', async ({ page }) => {
+  const healthyMintUrl = 'http://cashu-healthy-fixture.localhost';
+  const closingMintUrl = 'http://cashu-coinos-closing.localhost';
+  const errorMintUrl = 'http://cashu-error-fixture.localhost';
+  const invoice1Sat = makeValidBolt11('lnbc10n');
+  const invoice2Sat = makeValidBolt11('lnbc20n');
+  const coinosMotd = 'This mint is closing. Deposits and Lightning withdrawals are off. Cash out before 2027-01-08.';
+  const headers = {
+    'access-control-allow-origin': '*',
+    'access-control-allow-headers': 'content-type',
+  };
+
+  let mintQuoteState: 'UNPAID' | 'PAID' | 'ISSUED' = 'UNPAID';
+  let meltQuoteState: 'UNPAID' | 'PAID' = 'UNPAID';
+  const expiry = Math.floor(Date.now() / 1000) + 3600;
+
+  await page.context().route(`${healthyMintUrl}/**`, async (route) => {
+    const req = route.request();
+    const pathname = new URL(req.url()).pathname;
+    if (req.method() === 'OPTIONS') {
+      await route.fulfill({ status: 204, headers });
+      return;
+    }
+    if (pathname === '/v1/info') {
+      await route.fulfill({
+        json: {
+          name: 'Healthy Fixture Mint',
+          pubkey: mintKey,
+          nuts: {
+            '4': { methods: [{ method: 'bolt11', unit: 'sat', min_amount: 1, max_amount: 100000 }], disabled: false },
+            '5': { methods: [{ method: 'bolt11', unit: 'sat', min_amount: 1, max_amount: 100000 }], disabled: false },
+            '7': { supported: true },
+          },
+        },
+        headers,
+      });
+      return;
+    }
+    if (pathname === '/v1/keysets') {
+      await route.fulfill({ json: { keysets: [keyset] }, headers });
+      return;
+    }
+    if (pathname === '/v1/keys' || pathname === `/v1/keys/${keysetId}`) {
+      await route.fulfill({ json: { keysets: [{ ...keyset, keys: { 1: mintKey } }] }, headers });
+      return;
+    }
+    if (pathname === '/v1/mint/quote/bolt11' && req.method() === 'POST') {
+      mintQuoteState = 'UNPAID';
+      await route.fulfill({
+        json: {
+          quote: 'mint-q-1',
+          request: invoice1Sat,
+          amount: 1,
+          unit: 'sat',
+          state: mintQuoteState,
+          expiry,
+        },
+        headers,
+      });
+      return;
+    }
+    if (pathname === '/v1/mint/quote/bolt11/mint-q-1' && req.method() === 'GET') {
+      await route.fulfill({
+        json: {
+          quote: 'mint-q-1',
+          request: invoice1Sat,
+          amount: 1,
+          unit: 'sat',
+          state: mintQuoteState,
+          expiry,
+        },
+        headers,
+      });
+      return;
+    }
+    if (pathname === '/v1/mint/bolt11' && req.method() === 'POST') {
+      const { outputs } = req.postDataJSON() as { outputs: Array<{ id: string; amount: number; B_: string }> };
+      mintQuoteState = 'ISSUED';
+      await route.fulfill({
+        json: {
+          signatures: outputs.map((out) => ({ id: out.id, amount: out.amount, C_: out.B_ })),
+        },
+        headers,
+      });
+      return;
+    }
+    if (pathname === '/v1/swap' && req.method() === 'POST') {
+      const { outputs } = req.postDataJSON() as { outputs: Array<{ id: string; amount: number; B_: string }> };
+      await route.fulfill({
+        json: {
+          signatures: outputs.map((out) => ({ id: out.id, amount: out.amount, C_: out.B_ })),
+        },
+        headers,
+      });
+      return;
+    }
+    if (pathname === '/v1/checkstate' && req.method() === 'POST') {
+      const { Ys } = req.postDataJSON() as { Ys: string[] };
+      await route.fulfill({
+        json: {
+          states: Ys.map((Y) => ({ Y, state: 'UNSPENT', witness: null })),
+        },
+        headers,
+      });
+      return;
+    }
+    if (pathname === '/v1/melt/quote/bolt11' && req.method() === 'POST') {
+      meltQuoteState = 'UNPAID';
+      await route.fulfill({
+        json: {
+          quote: 'melt-q-1',
+          request: invoice1Sat,
+          amount: 1,
+          fee_reserve: 0,
+          unit: 'sat',
+          state: meltQuoteState,
+          expiry,
+          payment_preimage: null,
+        },
+        headers,
+      });
+      return;
+    }
+    if (pathname === '/v1/melt/quote/bolt11/melt-q-1' && req.method() === 'GET') {
+      await route.fulfill({
+        json: {
+          quote: 'melt-q-1',
+          request: invoice1Sat,
+          amount: 1,
+          fee_reserve: 0,
+          unit: 'sat',
+          state: meltQuoteState,
+          expiry,
+          payment_preimage: meltQuoteState === 'PAID' ? 'preimage-melt-1' : null,
+        },
+        headers,
+      });
+      return;
+    }
+    if (pathname === '/v1/melt/bolt11' && req.method() === 'POST') {
+      meltQuoteState = 'PAID';
+      await route.fulfill({
+        json: {
+          quote: 'melt-q-1',
+          request: invoice1Sat,
+          amount: 1,
+          fee_reserve: 0,
+          unit: 'sat',
+          state: 'PAID',
+          expiry,
+          payment_preimage: 'preimage-melt-1',
+          change: [],
+        },
+        headers,
+      });
+      return;
+    }
+    await route.fulfill({ status: 404, json: { detail: `Unexpected route ${pathname}` }, headers });
+  });
+
+  await page.context().route(`${closingMintUrl}/**`, async (route) => {
+    const req = route.request();
+    const pathname = new URL(req.url()).pathname;
+    if (req.method() === 'OPTIONS') {
+      await route.fulfill({ status: 204, headers });
+      return;
+    }
+    if (pathname === '/v1/info') {
+      await route.fulfill({
+        json: {
+          name: 'Coinos Closing',
+          pubkey: mintKey,
+          motd: coinosMotd,
+          nuts: {
+            '4': { methods: [], disabled: true },
+            '5': { methods: [], disabled: true },
+          },
+        },
+        headers,
+      });
+      return;
+    }
+    if (pathname === '/v1/keysets') {
+      await route.fulfill({ json: { keysets: [keyset] }, headers });
+      return;
+    }
+    if (pathname === '/v1/keys' || pathname === `/v1/keys/${keysetId}`) {
+      await route.fulfill({ json: { keysets: [{ ...keyset, keys: { 1: mintKey } }] }, headers });
+      return;
+    }
+    if (pathname === '/v1/mint/quote/bolt11' && req.method() === 'POST') {
+      await route.fulfill({ status: 400, json: { detail: coinosMotd, code: 20000 }, headers });
+      return;
+    }
+    await route.fulfill({ status: 404, json: { detail: 'Unexpected route' }, headers });
+  });
+
+  await page.context().route(`${errorMintUrl}/**`, async (route) => {
+    const req = route.request();
+    const pathname = new URL(req.url()).pathname;
+    if (req.method() === 'OPTIONS') {
+      await route.fulfill({ status: 204, headers });
+      return;
+    }
+    if (pathname === '/v1/info') {
+      await route.fulfill({
+        json: {
+          name: 'Error Mint',
+          pubkey: mintKey,
+          nuts: {
+            '4': { methods: [{ method: 'bolt11', unit: 'sat', min_amount: 1, max_amount: 100000 }], disabled: false },
+          },
+        },
+        headers,
+      });
+      return;
+    }
+    if (pathname === '/v1/keysets') {
+      await route.fulfill({ json: { keysets: [keyset] }, headers });
+      return;
+    }
+    if (pathname === '/v1/keys' || pathname === `/v1/keys/${keysetId}`) {
+      await route.fulfill({ json: { keysets: [{ ...keyset, keys: { 1: mintKey } }] }, headers });
+      return;
+    }
+    if (pathname === '/v1/mint/quote/bolt11' && req.method() === 'POST') {
+      await route.fulfill({ status: 400, json: { detail: 'Mint deposits temporarily paused', code: 20000 }, headers });
+      return;
+    }
+    await route.fulfill({ status: 404, json: { detail: 'Unexpected route' }, headers });
+  });
+
+  // Prevent discovery relay noise during this test
+  await page.addInitScript(() => {
+    (window as Window & { __IRIS_WALLET_RELAYS__?: string[] }).__IRIS_WALLET_RELAYS__ = [];
+  });
+
+  await page.goto('/');
+  const balance = page.getByTestId('wallet-balance');
+  const displayedSats = async () => (await balance.innerText()).replace(/[^0-9-]/g, '');
+  await expect.poll(displayedSats).toBe('0');
+
+  // 1. Add healthy mint, Coinos closing mint, and runtime-error mint
+  await page.getByTestId('wallet-tab-mints').click();
+  for (const url of [closingMintUrl, healthyMintUrl, errorMintUrl]) {
+    await page.getByTestId('mint-url-input').fill(url);
+    await page.getByTestId('mint-add-submit').click();
+    await expect(page.locator(`[data-testid="wallet-mint-row"][data-mint-url="${url}"]`)).toBeVisible({ timeout: 15_000 });
+  }
+
+  // Closing mint shows Deposits off badge & MOTD in Mints tab
+  const closingRow = page.locator(`[data-testid="wallet-mint-row"][data-mint-url="${closingMintUrl}"]`);
+  await expect(closingRow.getByTestId('wallet-mint-disabled')).toBeVisible();
+  await expect(closingRow.getByTestId('wallet-mint-motd')).toContainText('This mint is closing');
+
+  // 2. Receive -> Lightning defaults to the active healthy mint (skipping the closing mint added first)
+  await page.getByTestId('wallet-receive').click();
+  const receiveModal = page.getByTestId('receive-modal');
+  await receiveModal.getByTestId('receive-lightning-tab').click();
+  await expect(receiveModal.getByTestId('receive-lightning-mint')).toHaveValue(healthyMintUrl);
+
+  // 3. Switch to Coinos closing mint -> upfront warning + clicking Create invoice shows error INSIDE modal
+  await receiveModal.getByTestId('receive-lightning-mint').selectOption(closingMintUrl);
+  await expect(receiveModal.getByTestId('receive-mint-disabled-warning')).toBeVisible();
+  await expect(receiveModal.getByTestId('receive-mint-disabled-warning')).toContainText('This mint is closing');
+  await receiveModal.getByTestId('receive-lightning-amount').fill('1');
+  await receiveModal.getByTestId('receive-lightning-submit').click();
+  await expect(receiveModal.getByTestId('receive-error')).toBeVisible({ timeout: 10_000 });
+  await expect(receiveModal.getByTestId('receive-error')).toContainText('Lightning deposits are disabled');
+  await expect(receiveModal.getByTestId('receive-error')).toContainText('This mint is closing');
+
+  // 4. Switch to runtime-error mint -> HTTP 400 detail error renders INSIDE modal
+  await receiveModal.getByTestId('receive-lightning-mint').selectOption(errorMintUrl);
+  await receiveModal.getByTestId('receive-lightning-submit').click();
+  await expect(receiveModal.getByTestId('receive-error')).toBeVisible({ timeout: 10_000 });
+  await expect(receiveModal.getByTestId('receive-error')).toContainText('Mint deposits temporarily paused');
+
+  // 5. Switch to healthy mint -> creates BOLT-11 invoice, pending status displays INSIDE modal, then settles to 1 sat
+  await receiveModal.getByTestId('receive-lightning-mint').selectOption(healthyMintUrl);
+  await receiveModal.getByTestId('receive-lightning-amount').fill('1');
+  await receiveModal.getByTestId('receive-lightning-submit').click();
+  await expect(receiveModal.getByTestId('receive-lightning-invoice')).toHaveValue(invoice1Sat, { timeout: 10_000 });
+  await receiveModal.getByTestId('receive-lightning-check').click();
+  await expect(receiveModal.getByTestId('receive-status')).toContainText('Invoice status: pending.');
+
+  mintQuoteState = 'PAID';
+  await receiveModal.getByTestId('receive-lightning-check').click();
+  await expect(receiveModal).toHaveCount(0, { timeout: 10_000 });
+  await expect.poll(displayedSats).toBe('1');
+
+  // 6. Send Cashu ecash: insufficient balance error renders INSIDE send modal, then valid 1-sat token sends and reclaims
+  await page.getByTestId('wallet-send').click();
+  const sendModal = page.getByTestId('send-modal');
+  await sendModal.getByTestId('send-ecash-amount').fill('5');
+  await sendModal.getByTestId('send-ecash-submit').click();
+  await expect(sendModal.getByTestId('send-error')).toBeVisible({ timeout: 10_000 });
+
+  await sendModal.getByTestId('send-ecash-amount').fill('1');
+  await sendModal.getByTestId('send-ecash-submit').click();
+  await expect(sendModal.getByTestId('send-ecash-token')).toHaveValue(/^cashu[AB]/, { timeout: 10_000 });
+  await sendModal.getByRole('button', { name: 'Done' }).click();
+  await expect.poll(displayedSats).toBe('0');
+
+  await page.getByTestId('wallet-tab-activity').click();
+  await page.getByRole('button', { name: 'Reclaim' }).first().click();
+  await expect.poll(displayedSats, { timeout: 10_000 }).toBe('1');
+
+  // 7. Send Lightning (melt): insufficient balance error renders INSIDE modal, then 1-sat invoice quotes & pays
+  await page.getByTestId('wallet-send').click();
+  await sendModal.getByTestId('send-lightning-tab').click();
+  await sendModal.getByTestId('send-lightning-input').fill(invoice2Sat);
+  await sendModal.getByTestId('send-lightning-prepare').click();
+  await expect(sendModal.getByTestId('send-error')).toBeVisible({ timeout: 10_000 });
+  await expect(sendModal.getByTestId('send-error')).toContainText(/balance is too low/i);
+
+  await sendModal.getByTestId('send-lightning-input').fill(invoice1Sat);
+  await sendModal.getByTestId('send-lightning-prepare').click();
+  await expect(sendModal.getByTestId('send-lightning-quote')).toBeVisible({ timeout: 10_000 });
+  await sendModal.getByTestId('send-lightning-pay').click();
+  await expect(sendModal).toHaveCount(0, { timeout: 10_000 });
+  await expect.poll(displayedSats).toBe('0');
 });

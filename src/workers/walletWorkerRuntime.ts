@@ -55,12 +55,15 @@ import type {
   WalletWorkerResponse,
   WalletWorkerResult,
 } from './walletWorkerProtocol';
+import { getMintCapabilitySummary } from '../lib/mintCapabilities';
 import {
   assertAutomaticPaymentFee,
   assertSatTokenUnit,
+  formatWalletMintError,
   normalizeWalletMintUrl,
   projectWalletOperationFeeBits,
   requireTrustedWalletMint,
+  sanitizeWalletErrorMessage,
 } from './walletValidation';
 import { reclaimSendOperation } from './walletOperationRecovery';
 import { claimExternalMintQuotes, type SettledExternalQuoteStore } from './walletExternalMintClaim';
@@ -136,20 +139,6 @@ function operationResult(operation: {
   };
 }
 
-function safeErrorMessage(error: unknown): string {
-  const message = error instanceof Error ? error.message.trim() : '';
-  if (
-    !message
-    || /cashu[ab][a-z0-9_-]{40}/i.test(message)
-    || /ln(?:bc|tb|bcrt|sb)[a-z0-9]{20}/i.test(message)
-    || /nostr\+walletconnect:\/\/[a-z0-9]{16,}/i.test(message)
-    || /[?&]secret=[0-9a-f]{16,}/i.test(message)
-  ) {
-    return 'Wallet operation failed.';
-  }
-  return message.slice(0, 240);
-}
-
 function projectHistory(entry: HistoryEntry): WalletSnapshot['history'][number] {
   return {
     id: entry.id,
@@ -160,7 +149,7 @@ function projectHistory(entry: HistoryEntry): WalletSnapshot['history'][number] 
     mintUrl: entry.mintUrl,
     createdAt: entry.createdAt,
     updatedAt: entry.updatedAt,
-    error: entry.error ? safeErrorMessage(new Error(entry.error)) : null,
+    error: entry.error ? sanitizeWalletErrorMessage(new Error(entry.error)) : null,
   };
 }
 
@@ -186,13 +175,19 @@ async function buildSnapshot(entry: WalletInstanceState, manager: Manager): Prom
     reservedBits: balances.reduce((total, item) => total + item.reservedBits, 0),
     totalBits: balances.reduce((total, item) => total + item.totalBits, 0),
     balances,
-    mints: mints.map((mint) => ({
-      url: mint.mintUrl,
-      name:
-        (typeof mint.mintInfo?.name === 'string' && mint.mintInfo.name.trim())
-        || (mint.name && mint.name !== mint.mintUrl ? mint.name : new URL(mint.mintUrl).hostname),
-      trusted: mint.trusted,
-    })),
+    mints: mints.map((mint) => {
+      const capabilities = getMintCapabilitySummary(mint.mintInfo);
+      return {
+        url: mint.mintUrl,
+        name:
+          (typeof mint.mintInfo?.name === 'string' && mint.mintInfo.name.trim())
+          || (mint.name && mint.name !== mint.mintUrl ? mint.name : new URL(mint.mintUrl).hostname),
+        trusted: mint.trusted,
+        ...(capabilities.depositsDisabled ? { depositsDisabled: true } : {}),
+        ...(capabilities.withdrawalsDisabled ? { withdrawalsDisabled: true } : {}),
+        ...(capabilities.motd ? { motd: capabilities.motd } : {}),
+      };
+    }),
     history: history.map(projectHistory),
     updatedAt: Date.now(),
   };
@@ -368,9 +363,14 @@ async function getPaymentOperation(
     ? await manager.ops.melt.get(intent.operationId)
     : await manager.ops.melt.getByQuote({ mintUrl: intent.mintUrl, quoteId: intent.quoteId });
   if (!operation) {
-    operation = await manager.ops.melt.prepare({
-      quote: { mintUrl: intent.mintUrl, quoteId: intent.quoteId, method: 'bolt11' },
-    });
+    try {
+      operation = await manager.ops.melt.prepare({
+        quote: { mintUrl: intent.mintUrl, quoteId: intent.quoteId, method: 'bolt11' },
+      });
+    } catch (error) {
+      const mintInfo = await manager.mint.getMintInfo(intent.mintUrl).catch(() => null);
+      throw new Error(formatWalletMintError(error, mintInfo));
+    }
   }
   if (operation.id !== intent.operationId) {
     await writePaymentIntent({ ...intent, operationId: operation.id });
@@ -441,11 +441,17 @@ async function resolvePaymentIntent(
   }
 
   const mintUrl = await selectMintForAmount(manager, expectedBits, request.preferredMintUrl);
-  const quote = await manager.quotes.melt.create({
-    mintUrl,
-    method: 'bolt11',
-    methodData: { invoice },
-  });
+  let quote;
+  try {
+    quote = await manager.quotes.melt.create({
+      mintUrl,
+      method: 'bolt11',
+      methodData: { invoice },
+    });
+  } catch (error) {
+    const mintInfo = await manager.mint.getMintInfo(mintUrl).catch(() => null);
+    throw new Error(formatWalletMintError(error, mintInfo));
+  }
   if (quote.amount.toNumber() !== expectedBits) {
     throw new Error('Mint returned a quote for the wrong amount.');
   }
@@ -708,16 +714,21 @@ async function executeCommand(
       const mintUrl = normalizeWalletMintUrl(request.mintUrl);
       const amountBits = assertBits(request.amountBits);
       await requireTrustedWalletMint(manager.mint, mintUrl);
-      const quote = await manager.quotes.mint.create({ mintUrl, amount: Amount.from(amountBits), method: 'bolt11' });
-      const operation = await serialize(() => manager.ops.mint.prepare({ quote, amount: Amount.from(amountBits) }));
-      return {
-        result: {
-          ...operationResult(operation),
-          invoice: quote.request,
-          expiresAt: quote.expiry,
-        },
-        mutatedWallet: entry,
-      };
+      try {
+        const quote = await manager.quotes.mint.create({ mintUrl, amount: Amount.from(amountBits), method: 'bolt11' });
+        const operation = await serialize(() => manager.ops.mint.prepare({ quote, amount: Amount.from(amountBits) }));
+        return {
+          result: {
+            ...operationResult(operation),
+            invoice: quote.request,
+            expiresAt: quote.expiry,
+          },
+          mutatedWallet: entry,
+        };
+      } catch (error) {
+        const mintInfo = await manager.mint.getMintInfo(mintUrl).catch(() => null);
+        throw new Error(formatWalletMintError(error, mintInfo));
+      }
     }
     case 'wallet:refreshMint': {
       const operation = await manager.ops.mint.refresh(request.operationId);
@@ -907,7 +918,7 @@ export function createWalletWorkerRequestHandler(runtime: WorkerRuntime) {
         type: 'wallet:error',
         requestId: request.requestId,
         code: error instanceof SharedWalletError ? error.code : undefined,
-        message: safeErrorMessage(error),
+        message: sanitizeWalletErrorMessage(error),
         paymentStarted: paymentMayHaveStarted(request, error),
       });
     }

@@ -43,9 +43,14 @@ export type WalletListResult = {
 };
 export type WalletCreateInput = SharedWalletCreateInput;
 export type WalletBalance = SharedWalletBalance;
-export type WalletMint = SharedWalletMint;
+export type WalletMint = SharedWalletMint & {
+  depositsDisabled?: boolean;
+  withdrawalsDisabled?: boolean;
+  motd?: string;
+};
 export type WalletHistoryItem = SharedWalletHistoryItem;
-export type WalletSnapshot = SharedWalletSnapshot & {
+export type WalletSnapshot = Omit<SharedWalletSnapshot, 'mints'> & {
+  mints: WalletMint[];
   backend?: WalletBackend;
   nwcRelayHost?: string;
   nwcMethods?: string[];

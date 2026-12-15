@@ -113,6 +113,7 @@
   let receiveTokenInput = '';
   let receivePreview: WalletTokenPreview | null = null;
   let receivePreviewError = '';
+  let receiveNotice: { tone: 'info' | 'error'; text: string } | null = null;
   let receiveBusy = false;
   let receiveMintUrl = '';
   let receiveAmount = '100';
@@ -126,6 +127,7 @@
   let sendAmount = '21';
   let sendMemo = '';
   let sendBusy = false;
+  let sendError = '';
   let sentToken: WalletTokenResult | null = null;
   let sentTokenQr = '';
   let sendInvoiceInput = '';
@@ -153,6 +155,8 @@
   let nwcUriInput = '';
   let renameInput = '';
   let manageBusy = false;
+  let addWalletError = '';
+  let settingsNotice: { tone: 'info' | 'ok' | 'error'; text: string } | null = null;
 
   let unsubscribeSnapshots: (() => void) | null = null;
 
@@ -173,7 +177,15 @@
     ? wallets
     : [{ id: DEFAULT_SHARED_WALLET_ID, name: 'Main Wallet', kind: 'main', backend: 'cashu', createdAt: 0, updatedAt: 0 } satisfies WalletSummary];
   $: fiatEquivalent = loading ? '' : formatFiatEquivalent(snapshot.spendableBits, fiatCurrency, exchangeRates);
-  $: if (!receiveMintUrl && trustedMints.length > 0) receiveMintUrl = trustedMints[0].url;
+  $: {
+    const current = trustedMints.find((m) => m.url === receiveMintUrl) ?? null;
+    if (!current || (!receiveOpen && current.depositsDisabled)) {
+      const preferred = trustedMints.find((m) => !m.depositsDisabled) ?? trustedMints[0] ?? null;
+      const nextUrl = preferred?.url ?? '';
+      if (nextUrl !== receiveMintUrl) receiveMintUrl = nextUrl;
+    }
+  }
+  $: selectedReceiveMint = trustedMints.find((m) => m.url === receiveMintUrl) ?? null;
   $: if (sendMintUrl && !snapshot.balances.some((b) => b.mintUrl === sendMintUrl)) sendMintUrl = '';
 
   function formatSats(value: number): string {
@@ -210,7 +222,11 @@
         if (copiedField === label) copiedField = '';
       }, 2000);
     } catch {
-      setNotice('error', 'Clipboard write failed. Select and copy manually.');
+      const msg = 'Clipboard write failed. Select and copy manually.';
+      if (receiveOpen) receiveNotice = { tone: 'error', text: msg };
+      else if (sendOpen) sendError = msg;
+      else if (settingsOpen) settingsNotice = { tone: 'error', text: msg };
+      else setNotice('error', msg);
     }
   }
 
@@ -228,15 +244,17 @@
     try {
       if (navigator.storage?.persist) {
         persistedStorage = await navigator.storage.persist();
-        setNotice(
-          persistedStorage ? 'ok' : 'info',
-          persistedStorage
-            ? 'Browser granted persistent storage for your wallets.'
-            : 'Browser declined automatic persistence — keep your recovery phrase backed up.',
-        );
+        const tone = persistedStorage ? 'ok' : 'info';
+        const text = persistedStorage
+          ? 'Browser granted persistent storage for your wallets.'
+          : 'Browser declined automatic persistence — keep your recovery phrase backed up.';
+        if (settingsOpen) settingsNotice = { tone, text };
+        else setNotice(tone, text);
       }
     } catch {
-      setNotice('error', 'Unable to request persistent storage.');
+      const text = 'Unable to request persistent storage.';
+      if (settingsOpen) settingsNotice = { tone: 'error', text };
+      else setNotice('error', text);
     }
   }
 
@@ -266,6 +284,8 @@
     walletMenuOpen = false;
     const prevId = selectedWalletId;
     backupSecret = null;
+    receiveMintUrl = '';
+    sendMintUrl = '';
     if (prevId && prevId !== nextId) {
       void walletTopLevelApi.setActive(prevId, false).catch(() => undefined);
     }
@@ -292,6 +312,7 @@
     receiveTokenInput = '';
     receivePreview = null;
     receivePreviewError = '';
+    receiveNotice = null;
     receiveInvoice = null;
     receiveQr = '';
   }
@@ -299,6 +320,7 @@
   function openSend(): void {
     sendOpen = true;
     sendMode = isNwcActive ? 'lightning' : 'ecash';
+    sendError = '';
     sentToken = null;
     sentTokenQr = '';
     sendInvoiceInput = '';
@@ -325,7 +347,7 @@
       const text = await navigator.clipboard.readText();
       await inspectReceiveToken(text);
     } catch {
-      setNotice('error', 'Clipboard read was denied. Paste the token into the box.');
+      receivePreviewError = 'Clipboard read was denied. Paste the token into the box.';
     }
   }
 
@@ -347,14 +369,15 @@
   }
 
   async function createLightningReceive(): Promise<void> {
+    receiveNotice = null;
     const bits = Math.floor(Number(receiveAmount));
     const targetMint = isNwcActive ? `nwc://${nwcRelayHost || 'nwc'}` : receiveMintUrl;
     if (!targetMint) {
-      setNotice('error', 'Add and trust a mint first.');
+      receiveNotice = { tone: 'error', text: 'Add and trust a mint first.' };
       return;
     }
     if (!Number.isSafeInteger(bits) || bits <= 0) {
-      setNotice('error', 'Enter a positive sat amount.');
+      receiveNotice = { tone: 'error', text: 'Enter a positive sat amount.' };
       return;
     }
     receiveBusy = true;
@@ -362,7 +385,7 @@
       receiveInvoice = await walletTopLevelApi.createMintInvoice(selectedWalletId, targetMint, bits);
       receiveQr = await renderQrDataUrl(receiveInvoice.invoice.toUpperCase());
     } catch (error) {
-      setNotice('error', errorText(error));
+      receiveNotice = { tone: 'error', text: errorText(error) };
     } finally {
       receiveBusy = false;
     }
@@ -370,6 +393,7 @@
 
   async function refreshReceiveInvoice(): Promise<void> {
     if (!receiveInvoice) return;
+    receiveNotice = null;
     receiveBusy = true;
     try {
       const op = await walletTopLevelApi.refreshMint(selectedWalletId, receiveInvoice.operationId);
@@ -378,19 +402,20 @@
         receiveOpen = false;
         setNotice('ok', `Received ${formatSats(op.amountBits)} sats via Lightning.`);
       } else {
-        setNotice('info', `Invoice status: ${op.state}.`);
+        receiveNotice = { tone: 'info', text: `Invoice status: ${op.state}.` };
       }
     } catch (error) {
-      setNotice('error', errorText(error));
+      receiveNotice = { tone: 'error', text: errorText(error) };
     } finally {
       receiveBusy = false;
     }
   }
 
   async function submitSendToken(): Promise<void> {
+    sendError = '';
     const bits = Math.floor(Number(sendAmount));
     if (!Number.isSafeInteger(bits) || bits <= 0) {
-      setNotice('error', 'Enter a positive sat amount.');
+      sendError = 'Enter a positive sat amount.';
       return;
     }
     sendBusy = true;
@@ -404,7 +429,7 @@
       sentTokenQr = await renderQrDataUrl(sentToken.token);
       snapshot = await walletTopLevelApi.getSnapshot(selectedWalletId);
     } catch (error) {
-      setNotice('error', errorText(error));
+      sendError = errorText(error);
     } finally {
       sendBusy = false;
     }
@@ -412,6 +437,7 @@
 
   function handleInvoiceInput(value: string): void {
     sendInvoiceInput = value;
+    sendError = '';
     sendQuote = null;
     sendIntentId = '';
     const trimmed = value.trim().replace(/^lightning:/i, '');
@@ -420,9 +446,10 @@
   }
 
   async function prepareLightningSend(): Promise<void> {
+    sendError = '';
     const invoice = sendInvoiceInput.trim().replace(/^lightning:/i, '');
     if (!invoice || !sendInvoiceBits) {
-      setNotice('error', 'Paste a valid BOLT-11 Lightning invoice with a sat amount.');
+      sendError = 'Paste a valid BOLT-11 Lightning invoice with a sat amount.';
       return;
     }
     sendBusy = true;
@@ -444,7 +471,7 @@
         setNotice('ok', `Payment ${res.status}: ${formatSats(res.amountBits)} sats.`);
       }
     } catch (error) {
-      setNotice('error', errorText(error));
+      sendError = errorText(error);
     } finally {
       sendBusy = false;
     }
@@ -452,6 +479,7 @@
 
   async function executeLightningSend(): Promise<void> {
     if (!sendIntentId) return;
+    sendError = '';
     sendBusy = true;
     try {
       const res = await walletTopLevelApi.executePayment(selectedWalletId, sendIntentId, 'interactive');
@@ -459,7 +487,7 @@
       sendOpen = false;
       setNotice('ok', `Payment ${res.status}: ${formatSats(res.amountBits)} sats (fee ${res.feeBits} sats).`);
     } catch (error) {
-      setNotice('error', errorText(error));
+      sendError = errorText(error);
     } finally {
       sendBusy = false;
     }
@@ -529,11 +557,12 @@
 
   async function revealBackup(): Promise<void> {
     if (isFramed) return;
+    settingsNotice = null;
     backupBusy = true;
     try {
       backupSecret = await walletTopLevelApi.exportBackup(selectedWalletId);
     } catch (error) {
-      setNotice('error', errorText(error));
+      settingsNotice = { tone: 'error', text: errorText(error) };
     } finally {
       backupBusy = false;
     }
@@ -543,6 +572,7 @@
     if (isFramed) return;
     walletMenuOpen = false;
     backupSecret = null;
+    settingsNotice = null;
     renameInput = snapshot.walletName || activeWalletSummary?.name || '';
     settingsOpen = true;
   }
@@ -550,6 +580,7 @@
   function openAddWalletModal(mode: 'cashu' | 'nwc' | 'import' = 'cashu'): void {
     if (isFramed) return;
     walletMenuOpen = false;
+    addWalletError = '';
     addWalletMode = mode;
     addWalletOpen = true;
   }
@@ -572,11 +603,14 @@
   function handleWindowKeydown(event: KeyboardEvent): void {
     if (event.key !== 'Escape') return;
     if (walletMenuOpen) walletMenuOpen = false;
+    else if (receiveOpen && !receiveBusy) receiveOpen = false;
+    else if (sendOpen && !sendBusy) sendOpen = false;
     else if (settingsOpen && !manageBusy && !backupBusy) settingsOpen = false;
     else if (addWalletOpen && !manageBusy) addWalletOpen = false;
   }
 
   async function createNewWallet(): Promise<void> {
+    addWalletError = '';
     manageBusy = true;
     try {
       const created = await walletTopLevelApi.createWallet({
@@ -588,7 +622,7 @@
       await switchWallet(created.id);
       setNotice('ok', `Created wallet "${created.name}".`);
     } catch (error) {
-      setNotice('error', errorText(error));
+      addWalletError = errorText(error);
     } finally {
       manageBusy = false;
     }
@@ -596,6 +630,7 @@
 
   async function connectNwcWallet(): Promise<void> {
     if (!nwcUriInput.trim()) return;
+    addWalletError = '';
     manageBusy = true;
     try {
       const connected = await walletTopLevelApi.connectNwcWallet({
@@ -609,7 +644,7 @@
       activeTab = 'activity';
       setNotice('ok', `Connected NWC wallet "${connected.name}".`);
     } catch (error) {
-      setNotice('error', errorText(error));
+      addWalletError = errorText(error);
     } finally {
       manageBusy = false;
     }
@@ -617,6 +652,7 @@
 
   async function importExistingWallet(): Promise<void> {
     if (!importSecret.trim()) return;
+    addWalletError = '';
     manageBusy = true;
     try {
       const imported = await walletTopLevelApi.importWallet({
@@ -631,7 +667,7 @@
       activeTab = 'mints';
       setNotice('ok', `Imported "${imported.name}". Add your mints and click Restore to recover proofs.`);
     } catch (error) {
-      setNotice('error', errorText(error));
+      addWalletError = errorText(error);
     } finally {
       manageBusy = false;
     }
@@ -639,13 +675,14 @@
 
   async function renameActiveWallet(): Promise<void> {
     if (!renameInput.trim()) return;
+    settingsNotice = null;
     manageBusy = true;
     try {
       await walletTopLevelApi.renameWallet(selectedWalletId, renameInput.trim());
       await loadWalletListAndSnapshot(selectedWalletId);
-      setNotice('ok', 'Wallet renamed.');
+      settingsNotice = { tone: 'ok', text: 'Wallet renamed.' };
     } catch (error) {
-      setNotice('error', errorText(error));
+      settingsNotice = { tone: 'error', text: errorText(error) };
     } finally {
       manageBusy = false;
     }
@@ -653,6 +690,7 @@
 
   async function deleteActiveWallet(): Promise<void> {
     if (selectedWalletId === DEFAULT_SHARED_WALLET_ID) return;
+    settingsNotice = null;
     manageBusy = true;
     try {
       const toDelete = selectedWalletId;
@@ -663,7 +701,7 @@
       await switchWallet(DEFAULT_SHARED_WALLET_ID);
       setNotice('ok', wasNwc ? 'NWC wallet disconnected.' : 'Wallet deleted.');
     } catch (error) {
-      setNotice('error', errorText(error));
+      settingsNotice = { tone: 'error', text: errorText(error) };
     } finally {
       manageBusy = false;
     }
@@ -1001,36 +1039,46 @@
       <div class="list" data-testid="wallet-mints-list">
         {#each snapshot.mints as mint (mint.url)}
           {@const bal = snapshot.balances.find((b) => b.mintUrl === mint.url)}
-          <div class="row">
-            <div class="row-main">
-              <span class="row-title">{mint.name}</span>
-              <span class="row-sub">{mint.url} · {formatSats(bal?.spendableBits ?? 0)} sats</span>
+          <div class="row row-stack" data-testid="wallet-mint-row" data-mint-url={mint.url}>
+            <div class="row-top">
+              <div class="row-main">
+                <div class="mint-title-line">
+                  <span class="row-title">{mint.name}</span>
+                  {#if mint.depositsDisabled}
+                    <span class="badge danger" data-testid="wallet-mint-disabled">Deposits off</span>
+                  {/if}
+                </div>
+                <span class="row-sub">{mint.url} · {formatSats(bal?.spendableBits ?? 0)} sats</span>
+              </div>
+              <div class="row-end">
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  on:click={() => { reviewRequest = { url: mint.url, name: mint.name, nonce: ++reviewNonce }; }}
+                >
+                  Review
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  disabled={restoringMintUrl === mint.url}
+                  on:click={() => void restoreMint(mint.url)}
+                >
+                  {restoringMintUrl === mint.url ? 'Restoring…' : 'Restore'}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  disabled={mintBusy}
+                  on:click={() => void toggleMintTrust(mint.url, !mint.trusted)}
+                >
+                  {mint.trusted ? 'Trusted' : 'Trust'}
+                </button>
+              </div>
             </div>
-            <div class="row-end">
-              <button
-                type="button"
-                class="btn btn-secondary btn-sm"
-                on:click={() => { reviewRequest = { url: mint.url, name: mint.name, nonce: ++reviewNonce }; }}
-              >
-                Review
-              </button>
-              <button
-                type="button"
-                class="btn btn-secondary btn-sm"
-                disabled={restoringMintUrl === mint.url}
-                on:click={() => void restoreMint(mint.url)}
-              >
-                {restoringMintUrl === mint.url ? 'Restoring…' : 'Restore'}
-              </button>
-              <button
-                type="button"
-                class="btn btn-secondary btn-sm"
-                disabled={mintBusy}
-                on:click={() => void toggleMintTrust(mint.url, !mint.trusted)}
-              >
-                {mint.trusted ? 'Trusted' : 'Trust'}
-              </button>
-            </div>
+            {#if mint.depositsDisabled && mint.motd}
+              <span class="mint-motd" data-testid="wallet-mint-motd">{mint.motd}</span>
+            {/if}
           </div>
         {/each}
       </div>
@@ -1053,6 +1101,16 @@
         <h2>Settings &amp; Backup</h2>
         <button type="button" class="icon-btn" aria-label="Close" disabled={manageBusy || backupBusy} on:click={() => settingsOpen = false}>×</button>
       </div>
+
+      {#if settingsNotice}
+        <div
+          class={`notice ${settingsNotice.tone}`}
+          role={settingsNotice.tone === 'error' ? 'alert' : 'status'}
+          data-testid="settings-notice"
+        >
+          <span>{settingsNotice.text}</span>
+        </div>
+      {/if}
 
       {#if isNwcActive}
         <div class="modal-section" data-testid="nwc-connected-section">
@@ -1171,16 +1229,20 @@
       </div>
 
       <div class="seg seg-3">
-        <button type="button" class:active={addWalletMode === 'cashu'} data-testid="add-wallet-tab-cashu" on:click={() => addWalletMode = 'cashu'}>
+        <button type="button" class:active={addWalletMode === 'cashu'} data-testid="add-wallet-tab-cashu" on:click={() => { addWalletMode = 'cashu'; addWalletError = ''; }}>
           New Cashu
         </button>
-        <button type="button" class:active={addWalletMode === 'nwc'} data-testid="add-wallet-tab-nwc" on:click={() => addWalletMode = 'nwc'}>
+        <button type="button" class:active={addWalletMode === 'nwc'} data-testid="add-wallet-tab-nwc" on:click={() => { addWalletMode = 'nwc'; addWalletError = ''; }}>
           Connect NWC
         </button>
-        <button type="button" class:active={addWalletMode === 'import'} data-testid="add-wallet-tab-import" on:click={() => addWalletMode = 'import'}>
+        <button type="button" class:active={addWalletMode === 'import'} data-testid="add-wallet-tab-import" on:click={() => { addWalletMode = 'import'; addWalletError = ''; }}>
           Restore seed
         </button>
       </div>
+
+      {#if addWalletError}
+        <div class="notice error" role="alert" data-testid="add-wallet-error">{addWalletError}</div>
+      {/if}
 
       {#if addWalletMode === 'cashu'}
         <p class="card-copy">
@@ -1244,7 +1306,7 @@
 {#if receiveOpen}
   <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
   <div class="modal-backdrop" on:click|self={() => receiveOpen = false}>
-    <div class="modal" role="dialog" aria-label="Receive sats">
+    <div class="modal" role="dialog" aria-label="Receive sats" data-testid="receive-modal">
       <div class="modal-header">
         <h2>Receive</h2>
         <button type="button" class="icon-btn" aria-label="Close" on:click={() => receiveOpen = false}>×</button>
@@ -1252,10 +1314,10 @@
 
       {#if !isNwcActive}
         <div class="seg">
-          <button type="button" class:active={receiveMode === 'ecash'} data-testid="receive-ecash-tab" on:click={() => receiveMode = 'ecash'}>
+          <button type="button" class:active={receiveMode === 'ecash'} data-testid="receive-ecash-tab" on:click={() => { receiveMode = 'ecash'; receiveNotice = null; }}>
             Cashu token
           </button>
-          <button type="button" class:active={receiveMode === 'lightning'} data-testid="receive-lightning-tab" on:click={() => receiveMode = 'lightning'}>
+          <button type="button" class:active={receiveMode === 'lightning'} data-testid="receive-lightning-tab" on:click={() => { receiveMode = 'lightning'; receiveNotice = null; }}>
             Lightning
           </button>
         </div>
@@ -1298,7 +1360,7 @@
         {/if}
 
         {#if receivePreviewError}
-          <div class="notice error">{receivePreviewError}</div>
+          <div class="notice error" role="alert" data-testid="receive-error">{receivePreviewError}</div>
         {/if}
 
         <button
@@ -1315,34 +1377,75 @@
           <div class="qr-box"><img src={receiveQr} alt="Lightning invoice QR code" /></div>
         {/if}
         <textarea class="textarea" data-testid="receive-lightning-invoice" readonly value={receiveInvoice.invoice}></textarea>
+        {#if receiveNotice}
+          <div
+            class={`notice ${receiveNotice.tone}`}
+            role={receiveNotice.tone === 'error' ? 'alert' : 'status'}
+            data-testid={receiveNotice.tone === 'error' ? 'receive-error' : 'receive-status'}
+          >
+            {receiveNotice.text}
+          </div>
+        {/if}
         <div class="actions" style="justify-content: space-between;">
           <button type="button" class="btn btn-secondary" on:click={() => void copyText('invoice', receiveInvoice?.invoice ?? '')}>
             {copiedField === 'invoice' ? 'Copied' : 'Copy invoice'}
           </button>
-          <button type="button" class="btn btn-primary" disabled={receiveBusy} on:click={() => void refreshReceiveInvoice()}>
+          <button type="button" class="btn btn-primary" data-testid="receive-lightning-check" disabled={receiveBusy} on:click={() => void refreshReceiveInvoice()}>
             {receiveBusy ? 'Checking…' : 'Check payment'}
           </button>
         </div>
       {:else}
         {#if !isNwcActive && trustedMints.length === 0}
-          <div class="notice error">Add and trust a mint in the Mints tab before creating a Lightning invoice.</div>
+          <div class="notice error" role="alert" data-testid="receive-error">Add and trust a mint in the Mints tab before creating a Lightning invoice.</div>
         {:else if isNwcActive && !nwcCanMakeInvoice}
           <div class="notice info">This NWC connection does not permit creating invoices (<code>make_invoice</code>).</div>
         {:else}
           {#if !isNwcActive}
             <div class="field">
               <label for="receive-mint">Mint</label>
-              <select id="receive-mint" class="select" bind:value={receiveMintUrl}>
+              <select
+                id="receive-mint"
+                class="select"
+                data-testid="receive-lightning-mint"
+                bind:value={receiveMintUrl}
+                on:change={() => { receiveNotice = null; }}
+              >
                 {#each trustedMints as mint (mint.url)}
-                  <option value={mint.url}>{mint.name} ({mintHost(mint.url)})</option>
+                  <option value={mint.url}>
+                    {mint.name} ({mintHost(mint.url)}){mint.depositsDisabled ? ' — deposits off' : ''}
+                  </option>
                 {/each}
               </select>
             </div>
           {/if}
           <div class="field">
             <label for="receive-amount">Amount (sats)</label>
-            <input id="receive-amount" class="input" data-testid="receive-lightning-amount" type="number" min="1" step="1" bind:value={receiveAmount} />
+            <input
+              id="receive-amount"
+              class="input"
+              data-testid="receive-lightning-amount"
+              type="number"
+              min="1"
+              step="1"
+              bind:value={receiveAmount}
+              on:input={() => { receiveNotice = null; }}
+            />
           </div>
+          {#if receiveNotice}
+            <div
+              class={`notice ${receiveNotice.tone}`}
+              role={receiveNotice.tone === 'error' ? 'alert' : 'status'}
+              data-testid={receiveNotice.tone === 'error' ? 'receive-error' : 'receive-status'}
+            >
+              {receiveNotice.text}
+            </div>
+          {:else if !isNwcActive && selectedReceiveMint?.depositsDisabled}
+            <div class="notice error" role="alert" data-testid="receive-mint-disabled-warning">
+              {selectedReceiveMint.motd
+                ? `Lightning deposits are disabled on this mint: ${selectedReceiveMint.motd}`
+                : 'Lightning deposits are disabled on this mint.'}
+            </div>
+          {/if}
           <button type="button" class="btn btn-primary" data-testid="receive-lightning-submit" disabled={receiveBusy} on:click={() => void createLightningReceive()}>
             {receiveBusy ? 'Creating…' : 'Create invoice'}
           </button>
@@ -1355,7 +1458,7 @@
 {#if sendOpen}
   <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
   <div class="modal-backdrop" on:click|self={() => sendOpen = false}>
-    <div class="modal" role="dialog" aria-label="Send sats">
+    <div class="modal" role="dialog" aria-label="Send sats" data-testid="send-modal">
       <div class="modal-header">
         <h2>Send</h2>
         <button type="button" class="icon-btn" aria-label="Close" on:click={() => sendOpen = false}>×</button>
@@ -1363,10 +1466,10 @@
 
       {#if !isNwcActive}
         <div class="seg">
-          <button type="button" class:active={sendMode === 'ecash'} data-testid="send-ecash-tab" on:click={() => sendMode = 'ecash'}>
+          <button type="button" class:active={sendMode === 'ecash'} data-testid="send-ecash-tab" on:click={() => { sendMode = 'ecash'; sendError = ''; }}>
             Cashu token
           </button>
-          <button type="button" class:active={sendMode === 'lightning'} data-testid="send-lightning-tab" on:click={() => sendMode = 'lightning'}>
+          <button type="button" class:active={sendMode === 'lightning'} data-testid="send-lightning-tab" on:click={() => { sendMode = 'lightning'; sendError = ''; }}>
             Lightning
           </button>
         </div>
@@ -1378,6 +1481,9 @@
             <div class="qr-box"><img src={sentTokenQr} alt="Cashu token QR code" /></div>
           {/if}
           <textarea class="textarea" data-testid="send-ecash-token" readonly value={sentToken.token}></textarea>
+          {#if sendError}
+            <div class="notice error" role="alert" data-testid="send-error">{sendError}</div>
+          {/if}
           <div class="actions" style="justify-content: space-between;">
             <button type="button" class="btn btn-primary" on:click={() => void copyText('token', sentToken?.token ?? '')}>
               {copiedField === 'token' ? 'Copied' : 'Copy token'}
@@ -1396,12 +1502,15 @@
           </div>
           <div class="field">
             <label for="send-amount">Amount (sats)</label>
-            <input id="send-amount" class="input" data-testid="send-ecash-amount" type="number" min="1" step="1" bind:value={sendAmount} />
+            <input id="send-amount" class="input" data-testid="send-ecash-amount" type="number" min="1" step="1" bind:value={sendAmount} on:input={() => { sendError = ''; }} />
           </div>
           <div class="field">
             <label for="send-memo">Memo (optional)</label>
             <input id="send-memo" class="input" type="text" placeholder="Note" bind:value={sendMemo} />
           </div>
+          {#if sendError}
+            <div class="notice error" role="alert" data-testid="send-error">{sendError}</div>
+          {/if}
           <button type="button" class="btn btn-primary" data-testid="send-ecash-submit" disabled={sendBusy || snapshot.spendableBits <= 0} on:click={() => void submitSendToken()}>
             {sendBusy ? 'Creating token…' : 'Create Cashu token'}
           </button>
@@ -1424,17 +1533,23 @@
         {/if}
 
         {#if sendQuote}
-          <div class="notice info">
+          <div class="notice info" data-testid="send-lightning-quote">
             {#if isNwcActive}
               NWC: <strong>{nwcRelayHost || mintHost(sendQuote.mintUrl)}</strong> · Amount: <strong>{formatSats(sendQuote.amountBits)} sats</strong>
             {:else}
               Mint: <strong>{mintHost(sendQuote.mintUrl)}</strong> · Fee reserve: <strong>{formatSats(sendQuote.feeBits)} sats</strong> · Total: <strong>{formatSats(sendQuote.totalBits)} sats</strong>
             {/if}
           </div>
+          {#if sendError}
+            <div class="notice error" role="alert" data-testid="send-error">{sendError}</div>
+          {/if}
           <button type="button" class="btn btn-accent" data-testid="send-lightning-pay" disabled={sendBusy} on:click={() => void executeLightningSend()}>
             {sendBusy ? 'Paying…' : `Pay ${formatSats(sendQuote.totalBits)} sats`}
           </button>
         {:else}
+          {#if sendError}
+            <div class="notice error" role="alert" data-testid="send-error">{sendError}</div>
+          {/if}
           <button type="button" class="btn btn-primary" data-testid="send-lightning-prepare" disabled={sendBusy || sendInvoiceBits === null} on:click={() => void prepareLightningSend()}>
             {sendBusy ? 'Quoting…' : isNwcActive ? 'Prepare payment' : 'Check fee & prepare'}
           </button>

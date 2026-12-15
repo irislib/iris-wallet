@@ -52,3 +52,70 @@ export function projectWalletOperationFeeBits(fees: {
 }): number {
   return (fees.effective ?? fees.operation ?? fees.quoted ?? 0) + (fees.swap ?? 0);
 }
+
+const MAX_SAFE_ERROR_LENGTH = 360;
+
+function extractRawErrorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message.trim();
+  if (typeof error === 'string') return error.trim();
+  if (error && typeof error === 'object' && 'message' in error && typeof error.message === 'string') {
+    return error.message.trim();
+  }
+  return '';
+}
+
+export function sanitizeWalletErrorMessage(error: unknown): string {
+  const message = extractRawErrorMessage(error);
+  if (
+    !message
+    || /cashu[ab][a-z0-9_-]{40}/i.test(message)
+    || /ln(?:bc|tb|bcrt|sb)[a-z0-9]{20}/i.test(message)
+    || /nostr\+walletconnect:\/\/[a-z0-9]{16,}/i.test(message)
+    || /[?&]secret=[0-9a-f]{16,}/i.test(message)
+  ) {
+    return 'Wallet operation failed.';
+  }
+  return message.slice(0, MAX_SAFE_ERROR_LENGTH);
+}
+
+export function formatWalletMintError(
+  error: unknown,
+  mintInfo?: { motd?: string | null } | null,
+): string {
+  const raw = extractRawErrorMessage(error);
+  const motd = typeof mintInfo?.motd === 'string' && mintInfo.motd.trim() ? mintInfo.motd.trim() : '';
+
+  if (/^NUT-0?4 is disabled$/i.test(raw)) {
+    return motd
+      ? `Lightning deposits are disabled on this mint: ${motd}`
+      : 'Lightning deposits are disabled on this mint.';
+  }
+  if (/^NUT-0?5 is disabled$/i.test(raw)) {
+    return motd
+      ? `Lightning withdrawals are disabled on this mint: ${motd}`
+      : 'Lightning withdrawals are disabled on this mint.';
+  }
+  if (/^NUT-0?4 method (?:metadata is missing|\S+ does not support unit \S+)$/i.test(raw)) {
+    return motd
+      ? `This mint does not support sat Lightning deposits: ${motd}`
+      : 'This mint does not support sat Lightning deposits.';
+  }
+  if (/^NUT-0?5 method (?:metadata is missing|\S+ does not support unit \S+)$/i.test(raw)) {
+    return motd
+      ? `This mint does not support sat Lightning withdrawals: ${motd}`
+      : 'This mint does not support sat Lightning withdrawals.';
+  }
+
+  const minMatch = raw.match(/^NUT-0?(4|5) method \S+ unit \S+ requires amount >= (\d+)$/i);
+  if (minMatch) {
+    const action = minMatch[1] === '4' ? 'deposit' : 'withdrawal';
+    return `Minimum ${action} amount for this mint is ${minMatch[2]} sats.`;
+  }
+  const maxMatch = raw.match(/^NUT-0?(4|5) method \S+ unit \S+ requires amount <= (\d+)$/i);
+  if (maxMatch) {
+    const action = maxMatch[1] === '4' ? 'deposit' : 'withdrawal';
+    return `Maximum ${action} amount for this mint is ${maxMatch[2]} sats.`;
+  }
+
+  return raw || 'Wallet operation failed.';
+}

@@ -17,6 +17,7 @@
     "test:worker": "node --test tests/worker.test.mjs",
     "test:e2e": "pnpm run build && pnpm exec playwright test",
     "test:e2e:built": "pnpm exec playwright test",
+    "test:mint-integration": "node ./scripts/test-mint-integration.mjs",
     "test": "pnpm run test:unit && pnpm run test:worker && pnpm run check",
     "deploy:worker": "pnpm run build && node ./scripts/deploy-worker-assets.mjs --name iris-wallet --script scripts/https-static-assets-worker.mjs --assets dist --domain wallet.iris.to --compatibility-date 2026-04-01 --wrangler-version 4.112.0",
     "release:site": "node ./scripts/release-site.mjs wallet"

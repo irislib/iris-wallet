@@ -14,5 +14,6 @@ pnpm install
 pnpm run dev
 pnpm run test
 pnpm run test:e2e
+pnpm run test:mint-integration
 pnpm run release:site
 ```

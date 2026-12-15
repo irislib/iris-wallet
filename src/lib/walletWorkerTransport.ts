@@ -271,6 +271,14 @@ export const walletTopLevelApi = {
   deleteWallet: (walletId: string) => (
     requestWallet<{ ok: true }>({ type: 'wallet:deleteWallet', walletId })
   ),
+  removeMint: (walletId: string, mintUrl: string, discardProofs = false) => (
+    requestWallet<WalletSnapshot>({
+      type: 'wallet:removeMint',
+      walletId,
+      mintUrl,
+      ...(discardProofs ? { discardProofs: true } : {}),
+    })
+  ),
   restoreMint: (walletId: string, mintUrl: string) => (
     requestWallet<WalletRestoreMintResult>({ type: 'wallet:restoreMint', walletId, mintUrl })
   ),

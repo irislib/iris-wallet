@@ -64,6 +64,7 @@ export type WalletWorkerCommand =
   | { type: 'wallet:importWallet'; input: WalletImportInput }
   | { type: 'wallet:connectNwcWallet'; input: WalletConnectNwcInput }
   | { type: 'wallet:deleteWallet'; walletId: string }
+  | { type: 'wallet:removeMint'; walletId?: string; mintUrl: string; discardProofs?: boolean }
   | { type: 'wallet:restoreMint'; walletId?: string; mintUrl: string };
 
 export type WalletWorkerRequest = WalletWorkerCommand & {

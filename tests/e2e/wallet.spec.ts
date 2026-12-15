@@ -528,6 +528,8 @@ test('Cashu Lightning receive/send, ecash send/reclaim, and visible modal errors
     'access-control-allow-headers': 'content-type',
   };
 
+  let mintQuoteSeq = 0;
+  let currentMintQuoteId = 'mint-q-1';
   let mintQuoteState: 'UNPAID' | 'PAID' | 'ISSUED' = 'UNPAID';
   let meltQuoteState: 'UNPAID' | 'PAID' = 'UNPAID';
   const expiry = Math.floor(Date.now() / 1000) + 3600;
@@ -563,10 +565,11 @@ test('Cashu Lightning receive/send, ecash send/reclaim, and visible modal errors
       return;
     }
     if (pathname === '/v1/mint/quote/bolt11' && req.method() === 'POST') {
+      currentMintQuoteId = `mint-q-${++mintQuoteSeq}`;
       mintQuoteState = 'UNPAID';
       await route.fulfill({
         json: {
-          quote: 'mint-q-1',
+          quote: currentMintQuoteId,
           request: invoice1Sat,
           amount: 1,
           unit: 'sat',
@@ -577,10 +580,10 @@ test('Cashu Lightning receive/send, ecash send/reclaim, and visible modal errors
       });
       return;
     }
-    if (pathname === '/v1/mint/quote/bolt11/mint-q-1' && req.method() === 'GET') {
+    if (pathname === `/v1/mint/quote/bolt11/${currentMintQuoteId}` && req.method() === 'GET') {
       await route.fulfill({
         json: {
-          quote: 'mint-q-1',
+          quote: currentMintQuoteId,
           request: invoice1Sat,
           amount: 1,
           unit: 'sat',
@@ -766,10 +769,26 @@ test('Cashu Lightning receive/send, ecash send/reclaim, and visible modal errors
     await expect(page.locator(`[data-testid="wallet-mint-row"][data-mint-url="${url}"]`)).toBeVisible({ timeout: 15_000 });
   }
 
-  // Closing mint shows Deposits off badge & MOTD in Mints tab
+  // Closing mint shows Deposits off badge & MOTD in Mints tab, and buttons align right across rows
   const closingRow = page.locator(`[data-testid="wallet-mint-row"][data-mint-url="${closingMintUrl}"]`);
+  const healthyRow = page.locator(`[data-testid="wallet-mint-row"][data-mint-url="${healthyMintUrl}"]`);
   await expect(closingRow.getByTestId('wallet-mint-disabled')).toBeVisible();
   await expect(closingRow.getByTestId('wallet-mint-motd')).toContainText('This mint is closing');
+  await expect(healthyRow.getByTestId('wallet-mint-active')).toBeVisible();
+  await expect(page.getByTestId('active-mint-badge')).toContainText('Healthy Fixture Mint');
+
+  const closingRight = await closingRow.getByTestId('mint-remove-btn').boundingBox();
+  const healthyRight = await healthyRow.getByTestId('mint-remove-btn').boundingBox();
+  expect(closingRight && healthyRight).toBeTruthy();
+  expect(Math.abs((closingRight!.x + closingRight!.width) - (healthyRight!.x + healthyRight!.width))).toBeLessThanOrEqual(2);
+
+  // Active mint selection persists across switching active mints and pre-selects in Receive -> Lightning
+  const errorRow = page.locator(`[data-testid="wallet-mint-row"][data-mint-url="${errorMintUrl}"]`);
+  await errorRow.getByTestId('mint-select-active').click();
+  await expect(errorRow.getByTestId('wallet-mint-active')).toBeVisible();
+  await expect(page.getByTestId('active-mint-badge')).toContainText('Error Mint');
+  await healthyRow.getByTestId('mint-select-active').click();
+  await expect(healthyRow.getByTestId('wallet-mint-active')).toBeVisible();
 
   // 2. Receive -> Lightning defaults to the active healthy mint (skipping the closing mint added first)
   await page.getByTestId('wallet-receive').click();
@@ -836,5 +855,38 @@ test('Cashu Lightning receive/send, ecash send/reclaim, and visible modal errors
   await expect(sendModal.getByTestId('send-lightning-quote')).toBeVisible({ timeout: 10_000 });
   await sendModal.getByTestId('send-lightning-pay').click();
   await expect(sendModal).toHaveCount(0, { timeout: 10_000 });
+  await expect.poll(displayedSats).toBe('0');
+
+  // 8. Removing mints: 0-sat mints remove in one click; funded mint prompts to untrust or discard
+  await page.getByTestId('wallet-tab-mints').click();
+  await closingRow.getByTestId('mint-remove-btn').click();
+  await expect(closingRow).toHaveCount(0, { timeout: 10_000 });
+  await errorRow.getByTestId('mint-remove-btn').click();
+  await expect(errorRow).toHaveCount(0, { timeout: 10_000 });
+
+  // Re-fund healthy mint with 1 sat, then verify Remove offers Untrust (keeps 1 sat) and Remove & discard (clears balance)
+  await page.getByTestId('wallet-receive').click();
+  await receiveModal.getByTestId('receive-lightning-tab').click();
+  await receiveModal.getByTestId('receive-lightning-amount').fill('1');
+  await receiveModal.getByTestId('receive-lightning-submit').click();
+  await expect(receiveModal.getByTestId('receive-lightning-invoice')).toHaveValue(invoice1Sat, { timeout: 10_000 });
+  mintQuoteState = 'PAID';
+  await receiveModal.getByTestId('receive-lightning-check').click();
+  await expect(receiveModal).toHaveCount(0, { timeout: 10_000 });
+  await expect.poll(displayedSats).toBe('1');
+
+  await healthyRow.getByTestId('mint-remove-btn').click();
+  const removeModal = page.getByTestId('remove-mint-modal');
+  await expect(removeModal).toBeVisible();
+  await removeModal.getByTestId('remove-mint-untrust').click();
+  await expect(removeModal).toHaveCount(0, { timeout: 10_000 });
+  await expect(healthyRow.getByTestId('wallet-mint-untrusted')).toBeVisible();
+  await expect.poll(displayedSats).toBe('1');
+
+  await healthyRow.getByTestId('mint-remove-btn').click();
+  await expect(removeModal).toBeVisible();
+  await removeModal.getByTestId('remove-mint-discard').click();
+  await expect(removeModal).toHaveCount(0, { timeout: 10_000 });
+  await expect(healthyRow).toHaveCount(0, { timeout: 10_000 });
   await expect.poll(displayedSats).toBe('0');
 });

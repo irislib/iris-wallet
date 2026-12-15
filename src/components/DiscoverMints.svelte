@@ -238,9 +238,9 @@
       <h2 class="card-title">Recommended mints</h2>
       <p class="card-copy" data-testid="discover-mints-subtitle">
         {#if result?.rootedAtViewer}
-          Ranked by your Nostr Web of Trust.
+          Ranked by your Nostr Web of Trust. Only connected accounts are counted.
         {:else}
-          Ranked by Nostr Web of Trust.
+          Ranked by Nostr Web of Trust. Only connected accounts are counted.
         {/if}
       </p>
     </div>
@@ -329,7 +329,12 @@
                   </button>
                 {/if}
                 {#if mint.nutzapUserCount > 0}
-                  <span class="meta-text">{mint.nutzapUserCount} in network</span>
+                  <span
+                    class="meta-text"
+                    title="{mint.nutzapUserCount} connected {mint.nutzapUserCount === 1 ? 'person' : 'people'} in your Web of Trust list this mint for Nutzaps (unconnected and muted accounts excluded)"
+                  >
+                    {mint.nutzapUserCount} {mint.nutzapUserCount === 1 ? 'WoT user' : 'WoT users'}
+                  </span>
                 {/if}
                 {#if mint.unreachable}
                   <span class="badge warn">Offline</span>

@@ -138,7 +138,10 @@
   // Mints state
   let newMintUrl = '';
   let mintBusy = false;
+  let activeMintUrl = '';
   let restoringMintUrl = '';
+  let restoreMintSelectUrl = '';
+  let removeMintTarget: { url: string; name: string; trusted: boolean; totalBits: number } | null = null;
   let reviewRequest: { url: string; name?: string; nonce: number } | null = null;
   let reviewNonce = 0;
 
@@ -177,15 +180,62 @@
     ? wallets
     : [{ id: DEFAULT_SHARED_WALLET_ID, name: 'Main Wallet', kind: 'main', backend: 'cashu', createdAt: 0, updatedAt: 0 } satisfies WalletSummary];
   $: fiatEquivalent = loading ? '' : formatFiatEquivalent(snapshot.spendableBits, fiatCurrency, exchangeRates);
+  function activeMintStorageKey(walletId: string): string {
+    return `iris-wallet:active-mint:${walletId}`;
+  }
+
+  function readSavedActiveMint(walletId: string): string {
+    try {
+      return window.localStorage.getItem(activeMintStorageKey(walletId)) ?? '';
+    } catch {
+      return '';
+    }
+  }
+
+  function saveActiveMint(walletId: string, url: string): void {
+    try {
+      if (url) window.localStorage.setItem(activeMintStorageKey(walletId), url);
+      else window.localStorage.removeItem(activeMintStorageKey(walletId));
+    } catch {
+      // Ignore restricted storage environments.
+    }
+  }
+
+  function selectActiveMint(url: string): void {
+    if (!trustedMints.some((m) => m.url === url)) return;
+    activeMintUrl = url;
+    saveActiveMint(selectedWalletId, url);
+  }
+
   $: {
-    const current = trustedMints.find((m) => m.url === receiveMintUrl) ?? null;
-    if (!current || (!receiveOpen && current.depositsDisabled)) {
+    const currentActive = trustedMints.find((m) => m.url === activeMintUrl) ?? null;
+    if (!currentActive) {
       const preferred = trustedMints.find((m) => !m.depositsDisabled) ?? trustedMints[0] ?? null;
       const nextUrl = preferred?.url ?? '';
+      if (nextUrl !== activeMintUrl) activeMintUrl = nextUrl;
+    } else if (currentActive.depositsDisabled && !receiveOpen) {
+      const healthy = trustedMints.find((m) => !m.depositsDisabled);
+      if (healthy && healthy.url !== activeMintUrl) {
+        activeMintUrl = healthy.url;
+        saveActiveMint(selectedWalletId, healthy.url);
+      }
+    }
+  }
+  $: activeMint = trustedMints.find((m) => m.url === activeMintUrl) ?? null;
+  $: {
+    const currentReceive = trustedMints.find((m) => m.url === receiveMintUrl) ?? null;
+    if (!currentReceive) {
+      const nextUrl = activeMintUrl || trustedMints[0]?.url || '';
       if (nextUrl !== receiveMintUrl) receiveMintUrl = nextUrl;
+    } else if (!receiveOpen && activeMintUrl && receiveMintUrl !== activeMintUrl) {
+      receiveMintUrl = activeMintUrl;
     }
   }
   $: selectedReceiveMint = trustedMints.find((m) => m.url === receiveMintUrl) ?? null;
+  $: if (restoreMintSelectUrl && !snapshot.mints.some((m) => m.url === restoreMintSelectUrl)) restoreMintSelectUrl = '';
+  $: if (!restoreMintSelectUrl && snapshot.mints.length > 0) {
+    restoreMintSelectUrl = activeMintUrl || snapshot.mints[0].url;
+  }
   $: if (sendMintUrl && !snapshot.balances.some((b) => b.mintUrl === sendMintUrl)) sendMintUrl = '';
 
   function formatSats(value: number): string {
@@ -267,6 +317,7 @@
         ? targetId
         : list.defaultWalletId;
       selectedWalletId = validTarget;
+      activeMintUrl = readSavedActiveMint(validTarget);
       snapshot = await walletTopLevelApi.setActive(validTarget, true);
       renameInput = snapshot.walletName;
       // Refresh list balances now that the active manager is initialized.
@@ -284,7 +335,9 @@
     walletMenuOpen = false;
     const prevId = selectedWalletId;
     backupSecret = null;
+    activeMintUrl = readSavedActiveMint(nextId);
     receiveMintUrl = '';
+    restoreMintSelectUrl = '';
     sendMintUrl = '';
     if (prevId && prevId !== nextId) {
       void walletTopLevelApi.setActive(prevId, false).catch(() => undefined);
@@ -309,6 +362,7 @@
   function openReceive(): void {
     receiveOpen = true;
     receiveMode = isNwcActive ? 'lightning' : 'ecash';
+    receiveMintUrl = activeMintUrl || trustedMints[0]?.url || '';
     receiveTokenInput = '';
     receivePreview = null;
     receivePreviewError = '';
@@ -512,6 +566,33 @@
     mintBusy = true;
     try {
       snapshot = await walletTopLevelApi.setMintTrusted(selectedWalletId, url, trusted);
+      if (removeMintTarget?.url === url) removeMintTarget = null;
+      setNotice('ok', trusted ? `Trusted ${mintHost(url)}.` : `Untrusted ${mintHost(url)}. Your ecash remains safe to cash out.`);
+    } catch (error) {
+      setNotice('error', errorText(error));
+    } finally {
+      mintBusy = false;
+    }
+  }
+
+  function requestRemoveMint(mint: { url: string; name: string; trusted: boolean }, totalBits: number): void {
+    if (totalBits > 0) {
+      removeMintTarget = { url: mint.url, name: mint.name, trusted: mint.trusted, totalBits };
+      return;
+    }
+    void removeMint(mint.url, false);
+  }
+
+  async function removeMint(url: string, discardProofs: boolean): Promise<void> {
+    mintBusy = true;
+    try {
+      snapshot = await walletTopLevelApi.removeMint(selectedWalletId, url, discardProofs);
+      if (activeMintUrl === url) {
+        activeMintUrl = '';
+        saveActiveMint(selectedWalletId, '');
+      }
+      if (removeMintTarget?.url === url) removeMintTarget = null;
+      setNotice('ok', `Removed ${mintHost(url)}.`);
     } catch (error) {
       setNotice('error', errorText(error));
     } finally {
@@ -520,13 +601,23 @@
   }
 
   async function restoreMint(url: string): Promise<void> {
+    if (!url) return;
+    settingsNotice = null;
     restoringMintUrl = url;
     try {
+      const beforeBits = snapshot.totalBits;
       const res = await walletTopLevelApi.restoreMint(selectedWalletId, url);
       snapshot = res.snapshot;
-      setNotice('ok', `Restored proofs from ${mintHost(url)}.`);
+      const recovered = Math.max(0, res.snapshot.totalBits - beforeBits);
+      const msg = recovered > 0
+        ? `Restored ${formatSats(recovered)} sats from ${mintHost(url)}.`
+        : `Scanned ${mintHost(url)} — no unspent proofs found for this recovery phrase.`;
+      if (settingsOpen) settingsNotice = { tone: 'ok', text: msg };
+      else setNotice('ok', msg);
     } catch (error) {
-      setNotice('error', errorText(error));
+      const msg = errorText(error);
+      if (settingsOpen) settingsNotice = { tone: 'error', text: msg };
+      else setNotice('error', msg);
     } finally {
       restoringMintUrl = '';
     }
@@ -603,9 +694,10 @@
   function handleWindowKeydown(event: KeyboardEvent): void {
     if (event.key !== 'Escape') return;
     if (walletMenuOpen) walletMenuOpen = false;
+    else if (removeMintTarget && !mintBusy) removeMintTarget = null;
     else if (receiveOpen && !receiveBusy) receiveOpen = false;
     else if (sendOpen && !sendBusy) sendOpen = false;
-    else if (settingsOpen && !manageBusy && !backupBusy) settingsOpen = false;
+    else if (settingsOpen && !manageBusy && !backupBusy && !restoringMintUrl) settingsOpen = false;
     else if (addWalletOpen && !manageBusy) addWalletOpen = false;
   }
 
@@ -665,7 +757,7 @@
       addWalletOpen = false;
       await switchWallet(imported.id);
       activeTab = 'mints';
-      setNotice('ok', `Imported "${imported.name}". Add your mints and click Restore to recover proofs.`);
+      setNotice('ok', `Imported "${imported.name}". Add your mints, then open Settings → Restore ecash to recover proofs.`);
     } catch (error) {
       addWalletError = errorText(error);
     } finally {
@@ -927,7 +1019,20 @@
         {#if activeWalletSummary?.kind === 'routing'}
           <span class="badge routing">Routing pocket</span>
         {/if}
-        <span class="badge">{trustedMints.length} {trustedMints.length === 1 ? 'mint' : 'mints'}</span>
+        {#if activeMint}
+          <button
+            type="button"
+            class="badge badge-btn active-mint-pill"
+            data-testid="active-mint-badge"
+            title="Active mint for Lightning deposits — click to manage mints"
+            on:click={() => activeTab = 'mints'}
+          >
+            <span class="mint-dot active" aria-hidden="true"></span>
+            {activeMint.name}
+          </button>
+        {:else}
+          <span class="badge">{trustedMints.length} {trustedMints.length === 1 ? 'mint' : 'mints'}</span>
+        {/if}
         {#if persistedStorage === true}
           <span class="badge ok">Persistent storage</span>
         {:else if persistedStorage === false}
@@ -1039,18 +1144,48 @@
       <div class="list" data-testid="wallet-mints-list">
         {#each snapshot.mints as mint (mint.url)}
           {@const bal = snapshot.balances.find((b) => b.mintUrl === mint.url)}
-          <div class="row row-stack" data-testid="wallet-mint-row" data-mint-url={mint.url}>
+          {@const totalBits = bal?.totalBits ?? 0}
+          {@const isActiveMint = mint.trusted && activeMintUrl === mint.url}
+          <div class="row row-stack" class:mint-row-active={isActiveMint} data-testid="wallet-mint-row" data-mint-url={mint.url}>
             <div class="row-top">
-              <div class="row-main">
-                <div class="mint-title-line">
-                  <span class="row-title">{mint.name}</span>
-                  {#if mint.depositsDisabled}
-                    <span class="badge danger" data-testid="wallet-mint-disabled">Deposits off</span>
-                  {/if}
-                </div>
-                <span class="row-sub">{mint.url} · {formatSats(bal?.spendableBits ?? 0)} sats</span>
-              </div>
+              <button
+                type="button"
+                class="mint-select-btn"
+                data-testid="mint-select-active"
+                aria-pressed={isActiveMint}
+                disabled={!mint.trusted}
+                title={mint.trusted ? (isActiveMint ? 'Active mint' : 'Set as active mint') : 'Trust this mint to set it active'}
+                on:click={() => selectActiveMint(mint.url)}
+              >
+                <span class="mint-dot" class:active={isActiveMint} class:muted={!mint.trusted} aria-hidden="true"></span>
+                <span class="row-main">
+                  <span class="mint-title-line">
+                    <span class="row-title">{mint.name}</span>
+                    {#if isActiveMint}
+                      <span class="badge routing" data-testid="wallet-mint-active">Active</span>
+                    {/if}
+                    {#if !mint.trusted}
+                      <span class="badge warn" data-testid="wallet-mint-untrusted">Untrusted</span>
+                    {/if}
+                    {#if mint.depositsDisabled}
+                      <span class="badge danger" data-testid="wallet-mint-disabled">Deposits off</span>
+                    {/if}
+                  </span>
+                  <span class="row-sub">{mintHost(mint.url)} · {formatSats(bal?.spendableBits ?? 0)} sats</span>
+                </span>
+              </button>
               <div class="row-end">
+                {#if !mint.trusted}
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    data-testid="mint-trust-btn"
+                    disabled={mintBusy}
+                    on:click={() => void toggleMintTrust(mint.url, true)}
+                  >
+                    Trust
+                  </button>
+                {/if}
                 <button
                   type="button"
                   class="btn btn-secondary btn-sm"
@@ -1060,19 +1195,12 @@
                 </button>
                 <button
                   type="button"
-                  class="btn btn-secondary btn-sm"
-                  disabled={restoringMintUrl === mint.url}
-                  on:click={() => void restoreMint(mint.url)}
-                >
-                  {restoringMintUrl === mint.url ? 'Restoring…' : 'Restore'}
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-secondary btn-sm"
+                  class="btn btn-danger btn-sm"
+                  data-testid="mint-remove-btn"
                   disabled={mintBusy}
-                  on:click={() => void toggleMintTrust(mint.url, !mint.trusted)}
+                  on:click={() => requestRemoveMint(mint, totalBits)}
                 >
-                  {mint.trusted ? 'Trusted' : 'Trust'}
+                  Remove
                 </button>
               </div>
             </div>
@@ -1095,11 +1223,11 @@
 
 {#if !isFramed && settingsOpen}
   <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-  <div class="modal-backdrop" on:click|self={() => !manageBusy && !backupBusy && (settingsOpen = false)}>
+  <div class="modal-backdrop" on:click|self={() => !manageBusy && !backupBusy && !restoringMintUrl && (settingsOpen = false)}>
     <div class="modal" role="dialog" aria-label="Wallet settings and backup" data-testid="wallet-settings-modal">
       <div class="modal-header">
         <h2>Settings &amp; Backup</h2>
-        <button type="button" class="icon-btn" aria-label="Close" disabled={manageBusy || backupBusy} on:click={() => settingsOpen = false}>×</button>
+        <button type="button" class="icon-btn" aria-label="Close" disabled={manageBusy || backupBusy || Boolean(restoringMintUrl)} on:click={() => settingsOpen = false}>×</button>
       </div>
 
       {#if settingsNotice}
@@ -1171,6 +1299,41 @@
                 </button>
               </div>
             </div>
+          {/if}
+        </div>
+
+        <div class="modal-divider"></div>
+
+        <div class="modal-section" data-testid="settings-restore-section">
+          <h3>Restore ecash (NUT-13)</h3>
+          <p class="card-copy">
+            Scan a mint with your recovery phrase to recover unspent ecash after restoring a backup on a new device.
+          </p>
+          {#if snapshot.mints.length > 0}
+            <div class="inline-form">
+              <select
+                class="select"
+                aria-label="Mint to restore from"
+                data-testid="settings-restore-mint"
+                bind:value={restoreMintSelectUrl}
+                disabled={Boolean(restoringMintUrl)}
+              >
+                {#each snapshot.mints as mint (mint.url)}
+                  <option value={mint.url}>{mint.name} ({mintHost(mint.url)})</option>
+                {/each}
+              </select>
+              <button
+                type="button"
+                class="btn btn-secondary"
+                data-testid="settings-restore-submit"
+                disabled={Boolean(restoringMintUrl) || !restoreMintSelectUrl}
+                on:click={() => void restoreMint(restoreMintSelectUrl)}
+              >
+                {restoringMintUrl ? 'Scanning…' : 'Restore'}
+              </button>
+            </div>
+          {:else}
+            <p class="card-copy">Add a mint in the Mints tab first to scan it with your recovery phrase.</p>
           {/if}
         </div>
       {/if}
@@ -1303,6 +1466,55 @@
   </div>
 {/if}
 
+{#if removeMintTarget}
+  <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+  <div class="modal-backdrop" on:click|self={() => !mintBusy && (removeMintTarget = null)}>
+    <div class="modal" role="dialog" aria-label="Remove mint" data-testid="remove-mint-modal">
+      <div class="modal-header">
+        <h2>Remove {removeMintTarget.name}?</h2>
+        <button type="button" class="icon-btn" aria-label="Close" disabled={mintBusy} on:click={() => removeMintTarget = null}>×</button>
+      </div>
+      <p class="card-copy">
+        This mint still holds <strong>{formatSats(removeMintTarget.totalBits)} sats</strong>.
+        {#if removeMintTarget.trusted}
+          Untrusting removes it from deposits and auto-payments while keeping your ecash so you can cash out.
+        {/if}
+        Removing it deletes its local proofs from this browser (you can restore later with your recovery phrase if the mint is online).
+      </p>
+      <div class="list">
+        {#if removeMintTarget.trusted}
+          <button
+            type="button"
+            class="btn btn-primary"
+            data-testid="remove-mint-untrust"
+            disabled={mintBusy}
+            on:click={() => removeMintTarget && void toggleMintTrust(removeMintTarget.url, false)}
+          >
+            Untrust mint (keep {formatSats(removeMintTarget.totalBits)} sats)
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="btn btn-danger"
+          data-testid="remove-mint-discard"
+          disabled={mintBusy}
+          on:click={() => removeMintTarget && void removeMint(removeMintTarget.url, true)}
+        >
+          Remove &amp; discard proofs
+        </button>
+        <button
+          type="button"
+          class="btn btn-secondary"
+          disabled={mintBusy}
+          on:click={() => removeMintTarget = null}
+        >
+          Cancel
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
 {#if receiveOpen}
   <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
   <div class="modal-backdrop" on:click|self={() => receiveOpen = false}>
@@ -1408,7 +1620,11 @@
                 class="select"
                 data-testid="receive-lightning-mint"
                 bind:value={receiveMintUrl}
-                on:change={() => { receiveNotice = null; }}
+                on:change={() => {
+                  receiveNotice = null;
+                  const picked = trustedMints.find((m) => m.url === receiveMintUrl);
+                  if (picked && !picked.depositsDisabled) selectActiveMint(picked.url);
+                }}
               >
                 {#each trustedMints as mint (mint.url)}
                   <option value={mint.url}>

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { getMintCapabilitySummary } from '../src/lib/mintCapabilities';
 import { reclaimSendOperation } from '../src/workers/walletOperationRecovery';
+import { createPacedRestoreFetch } from '../src/workers/walletRestorePacing';
 import {
   assertAutomaticPaymentFee,
   assertSatTokenUnit,
@@ -105,6 +106,38 @@ describe('walletValidation', () => {
       .toBe('Wallet operation failed.');
     expect(sanitizeWalletErrorMessage(new Error(`bad nostr+walletconnect://${'f'.repeat(64)}?secret=${'a'.repeat(64)}`)))
       .toBe('Wallet operation failed.');
+  });
+
+  it('paces POST /v1/restore bursts and retries transient 429 or CORS-stripped TypeErrors', async () => {
+    let clock = 1_000;
+    const sleeps: number[] = [];
+    let calls = 0;
+    const paced = createPacedRestoreFetch(
+      (async () => {
+        calls += 1;
+        if (calls === 1) return new Response('rate limited', { status: 429 });
+        if (calls === 2) throw new TypeError('Failed to fetch');
+        return new Response(JSON.stringify({ outputs: [], signatures: [] }), { status: 200 });
+      }) as typeof fetch,
+      {
+        minIntervalMs: 250,
+        retryDelaysMs: [1_000, 2_000],
+        now: () => clock,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+          clock += ms;
+        },
+      },
+    );
+
+    const res = await paced('https://mint.example/v1/restore', { method: 'POST', body: '{}' });
+    expect(res.status).toBe(200);
+    expect(calls).toBe(3);
+    expect(sleeps).toEqual([1_000, 2_000]);
+
+    // Subsequent restore call on the same endpoint is paced by minIntervalMs.
+    await paced('https://mint.example/v1/restore', { method: 'POST', body: '{}' });
+    expect(sleeps.at(-1)).toBe(250);
   });
 
   it('parses valid 12-word BIP-39 phrases and 64-byte hex seeds', () => {

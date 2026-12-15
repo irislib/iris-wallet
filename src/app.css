@@ -8,10 +8,12 @@
   --text: #f4f4f8;
   --muted: rgba(244, 244, 248, 0.62);
   --accent: #8b5cf6;
+  --accent-text: #c4b5fd;
   --accent-2: #ec4899;
   --accent-grad: linear-gradient(135deg, #8b5cf6, #ec4899);
   --solid: #f4f4f8;
   --on-solid: #09090d;
+  --accent-text: #c4b5fd;
   --ok: #34d399;
   --warn: #fbbf24;
   --err: #f87171;
@@ -30,6 +32,7 @@
     --muted: rgba(17, 17, 24, 0.6);
     --solid: #111118;
     --on-solid: #ffffff;
+    --accent-text: #6d28d9;
     --ok: #059669;
     --warn: #b45309;
     --err: #dc2626;
@@ -47,6 +50,7 @@
   --muted: rgba(17, 17, 24, 0.6);
   --solid: #111118;
   --on-solid: #ffffff;
+  --accent-text: #6d28d9;
   --ok: #059669;
   --warn: #b45309;
   --err: #dc2626;
@@ -63,6 +67,7 @@
   --muted: rgba(244, 244, 248, 0.62);
   --solid: #f4f4f8;
   --on-solid: #09090d;
+  --accent-text: #c4b5fd;
   --ok: #34d399;
   --warn: #fbbf24;
   --err: #f87171;
@@ -325,7 +330,7 @@ button:disabled {
 
 .badge.routing {
   background: rgba(139, 92, 246, 0.16);
-  color: #c4b5fd;
+  color: var(--accent-text);
 }
 
 .balance-value {
@@ -501,6 +506,8 @@ button:disabled {
 
 .row-stack {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-content: stretch;
   gap: 8px;
 }
 
@@ -509,7 +516,55 @@ button:disabled {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  width: 100%;
   min-width: 0;
+}
+
+.mint-row-active {
+  border-color: rgba(139, 92, 246, 0.45);
+}
+
+.mint-select-btn {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+}
+
+.mint-select-btn:disabled {
+  opacity: 1;
+  cursor: default;
+}
+
+.mint-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  border: 2px solid var(--muted);
+  background: transparent;
+  opacity: 0.45;
+  flex-shrink: 0;
+  transition: background 0.12s, border-color 0.12s, opacity 0.12s;
+}
+
+.mint-dot.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  opacity: 1;
+  box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.22);
+}
+
+.mint-dot.muted {
+  opacity: 0.22;
+}
+
+.active-mint-pill {
+  color: var(--text);
 }
 
 .row-main {

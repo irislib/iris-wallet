@@ -66,6 +66,7 @@ import {
   sanitizeWalletErrorMessage,
 } from './walletValidation';
 import { reclaimSendOperation } from './walletOperationRecovery';
+import { withRestoreFetchPacing } from './walletRestorePacing';
 import { claimExternalMintQuotes, type SettledExternalQuoteStore } from './walletExternalMintClaim';
 import { LockedMintClaimController } from './walletLockedMintClaim';
 
@@ -687,9 +688,53 @@ async function executeCommand(
     }
     case 'wallet:setMintTrusted': {
       const mintUrl = normalizeWalletMintUrl(request.mintUrl);
-      await serialize(() => (
-        request.trusted ? manager.mint.trustMint(mintUrl) : manager.mint.untrustMint(mintUrl)
-      ));
+      await serialize(async () => {
+        if (request.trusted) {
+          await manager.mint.trustMint(mintUrl);
+        } else {
+          try {
+            await manager.mint.untrustMint(mintUrl);
+          } catch {
+            if (!entry.repositories) throw new Error('Wallet storage is unavailable.');
+            await entry.repositories.mintRepository.setMintTrusted(mintUrl, false);
+          }
+        }
+      });
+      return { result: await buildSnapshot(entry, manager), mutatedWallet: entry };
+    }
+    case 'wallet:removeMint': {
+      const mintUrl = normalizeWalletMintUrl(request.mintUrl);
+      await serialize(async () => {
+        if (!entry.repositories) {
+          throw new Error('Wallet storage is unavailable.');
+        }
+        const byMint = await manager.wallet.balances.byMint();
+        const balance = byMint[mintUrl];
+        const totalBits = balance ? balance.total.toNumber() : 0;
+        if (totalBits > 0 && request.discardProofs !== true) {
+          throw new Error(
+            `This mint still holds ${totalBits} sats. Untrust it to keep your ecash, or confirm removal to discard local proofs.`,
+          );
+        }
+        try {
+          await manager.mint.untrustMint(mintUrl);
+        } catch {
+          await entry.repositories.mintRepository.setMintTrusted(mintUrl, false).catch(() => undefined);
+        }
+        if (request.discardProofs === true) {
+          const [ready, inflight] = await Promise.all([
+            entry.repositories.proofRepository.getReadyProofs(mintUrl),
+            entry.repositories.proofRepository.getInflightProofs([mintUrl]),
+          ]);
+          const secrets = [...new Set([...ready, ...inflight].map((p) => p.secret))];
+          if (secrets.length > 0) {
+            await entry.repositories.proofRepository.deleteProofs(mintUrl, secrets);
+          }
+        }
+        const keysets = await entry.repositories.keysetRepository.getKeysetsByMintUrl(mintUrl);
+        await Promise.all(keysets.map((ks) => entry.repositories!.keysetRepository.deleteKeyset(mintUrl, ks.id)));
+        await entry.repositories.mintRepository.deleteMint(mintUrl);
+      });
       return { result: await buildSnapshot(entry, manager), mutatedWallet: entry };
     }
     case 'wallet:restoreMint': {
@@ -699,7 +744,15 @@ async function executeCommand(
         if (!existing) {
           await manager.mint.addMint(mintUrl, { trusted: true });
         }
-        await manager.wallet.restore(mintUrl);
+        try {
+          await withRestoreFetchPacing(() => manager.wallet.restore(mintUrl));
+        } catch (error) {
+          if (error instanceof Error && /Failed to restore some keysets/i.test(error.message)) {
+            const host = new URL(mintUrl).hostname;
+            throw new Error(`Could not scan all keysets on ${host}. The mint may be rate-limiting or temporarily unavailable — wait a few seconds and try again.`);
+          }
+          throw error;
+        }
       });
       return {
         result: {

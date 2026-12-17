@@ -67,6 +67,7 @@ const VIEWER_GRAPH_TIMEOUT_MS = 2_500;
 const MAX_MINTS_TO_PROBE = 24;
 
 let sharedLoginHelper: SharedLoginAppHelper | null = null;
+let sharedLoginFlagInitialized = false;
 let cachedBaseBytes: Uint8Array | null = null;
 let cachedTrust: MintTrustContext | null = null;
 let cachedViewerPubkey: string | null = null;
@@ -82,7 +83,25 @@ function getSharedLoginHelper(): SharedLoginAppHelper | null {
   if (!sharedLoginHelper) {
     sharedLoginHelper = createSharedLoginAppHelper();
   }
+  if (!sharedLoginFlagInitialized) {
+    sharedLoginFlagInitialized = true;
+    sharedLoginHelper.initFlag();
+  }
   return sharedLoginHelper;
+}
+
+export function setSharedLoginHelperForTests(next: SharedLoginAppHelper | null): void {
+  sharedLoginHelper?.destroy();
+  sharedLoginHelper = next;
+  sharedLoginFlagInitialized = false;
+  cachedTrust = null;
+  cachedViewerPubkey = null;
+  cachedReviews = [];
+  cachedNutzapLists = [];
+  cachedAnnouncements = [];
+  cachedLastFetchedAt = 0;
+  httpInfoCache.clear();
+  profileCache.clear();
 }
 
 function getNip07(): {

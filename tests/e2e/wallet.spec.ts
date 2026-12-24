@@ -5,6 +5,7 @@ import type { Duplex } from 'node:stream';
 import { expect, test } from '@playwright/test';
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 import * as nip44 from 'nostr-tools/nip44';
+import { SocialGraph } from 'nostr-social-graph';
 
 const provenance = JSON.parse(
   readFileSync(new URL('../../src/assets/socialGraphSnapshot.provenance.json', import.meta.url), 'utf8'),
@@ -105,9 +106,21 @@ test('discovers Web-of-Trust mints with progress/countdown, filters closing mint
   const trustedMintUrl = 'https://trusted-wot.mint.example';
   const closingMintUrl = 'https://closing-coinos.mint.example';
   const spamMintUrl = 'https://unconnected-spam.mint.example';
+  const forgedMintUrl = 'https://forged-review.mint.example';
   const relayUrl = 'wss://mock-relay.example';
-  const connectedPubkey = provenance.root;
-  const unconnectedPubkey = 'f'.repeat(64);
+  const sign = (sk: Uint8Array, kind: number, created_at: number, tags: string[][], content: string) =>
+    JSON.parse(JSON.stringify(finalizeEvent({ kind, created_at, tags, content }, sk))) as Record<string, unknown>;
+  const connectedKey = generateSecretKey();
+  const unconnectedKey = generateSecretKey();
+  const connectedPubkey = getPublicKey(connectedKey);
+  // The wallet's trust network, with one person in it whose key this test has.
+  const graph = new SocialGraph(provenance.root);
+  graph.handleEvent({
+    id: '1'.repeat(64), pubkey: provenance.root, created_at: 1000, kind: 3,
+    tags: [['p', connectedPubkey]], content: '', sig: '2'.repeat(128),
+  });
+  const graphBytes = Buffer.from(await graph.toBinary());
+  await page.route('**/socialGraph*.bin', (route) => route.fulfill({ body: graphBytes, contentType: 'application/octet-stream' }));
   const headers = {
     'access-control-allow-origin': '*',
     'access-control-allow-headers': 'content-type',
@@ -185,40 +198,19 @@ test('discovers Web-of-Trust mints with progress/countdown, filters closing mint
       const kinds = filter.kinds ?? [];
       setTimeout(() => {
         if (kinds.includes(38000)) {
+          const review = (sk: Uint8Array, at: number, mint: string, text: string) =>
+            sign(sk, 38000, at, [['d', mint], ['k', '38172'], ['u', mint, 'cashu']], text);
+          ws.send(JSON.stringify(['EVENT', subId, review(connectedKey, 1730000000, trustedMintUrl, '[5/5] Instant melts and great uptime')]));
+          ws.send(JSON.stringify(['EVENT', subId, review(connectedKey, 1730000002, closingMintUrl, '[5/5] Used to be great before shutting down')]));
+          ws.send(JSON.stringify(['EVENT', subId, review(unconnectedKey, 1730000001, spamMintUrl, '[5/5] Totally legit spam mint')]));
+          // A relay putting a trusted person's name on a review they never wrote.
           ws.send(JSON.stringify(['EVENT', subId, {
-            id: '1'.repeat(64),
+            ...review(unconnectedKey, 1730000003, forgedMintUrl, '[5/5] Trust me'),
             pubkey: connectedPubkey,
-            created_at: 1730000000,
-            kind: 38000,
-            tags: [['k', '38172'], ['u', trustedMintUrl, 'cashu']],
-            content: '[5/5] Instant melts and great uptime',
-          }]));
-          ws.send(JSON.stringify(['EVENT', subId, {
-            id: '4'.repeat(64),
-            pubkey: connectedPubkey,
-            created_at: 1730000002,
-            kind: 38000,
-            tags: [['k', '38172'], ['u', closingMintUrl, 'cashu']],
-            content: '[5/5] Used to be great before shutting down',
-          }]));
-          ws.send(JSON.stringify(['EVENT', subId, {
-            id: '2'.repeat(64),
-            pubkey: unconnectedPubkey,
-            created_at: 1730000001,
-            kind: 38000,
-            tags: [['k', '38172'], ['u', spamMintUrl, 'cashu']],
-            content: '[5/5] Totally legit spam mint',
           }]));
         }
         if (kinds.includes(0)) {
-          ws.send(JSON.stringify(['EVENT', subId, {
-            id: '3'.repeat(64),
-            pubkey: connectedPubkey,
-            created_at: 1730000000,
-            kind: 0,
-            tags: [],
-            content: JSON.stringify({ display_name: 'Graph Root' }),
-          }]));
+          ws.send(JSON.stringify(['EVENT', subId, sign(connectedKey, 0, 1730000000, [], JSON.stringify({ display_name: 'Trusted Friend' }))]));
         }
         ws.send(JSON.stringify(['EOSE', subId]));
       }, 300);
@@ -242,10 +234,11 @@ test('discovers Web-of-Trust mints with progress/countdown, filters closing mint
   await expect(items.first()).toContainText('5.0');
   await expect(page.getByTestId('discover-mints-list')).not.toContainText('unconnected-spam.mint.example');
   await expect(page.getByTestId('discover-mints-list')).not.toContainText('closing-coinos.mint.example');
+  await expect(page.getByTestId('discover-mints-list')).not.toContainText('forged-review.mint.example');
 
   // Expand connected review
   await items.first().getByTestId('discover-mint-reviews-toggle').click();
-  await expect(page.getByTestId('discover-mint-reviews-list')).toContainText('Graph Root');
+  await expect(page.getByTestId('discover-mint-reviews-list')).toContainText('Trusted Friend');
   await expect(page.getByTestId('discover-mint-reviews-list')).toContainText('Instant melts and great uptime');
 
   // Add discovered mint in one click
@@ -350,6 +343,8 @@ async function startLocalWsRelay(
       }
     });
 
+    // A browser may hang up while an answer is on its way.
+    socket.on('error', () => socket.destroy());
     socket.on('close', () => {
       sockets.delete(socket);
       for (const fn of closeListeners) fn();

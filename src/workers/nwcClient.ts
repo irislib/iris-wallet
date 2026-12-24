@@ -37,8 +37,6 @@ export type NwcInfoResult = {
 const MAX_URI_LENGTH = 8_192;
 const MAX_RELAY_URL_LENGTH = 2_048;
 const MAX_RELAYS = 4;
-const INFO_TIMEOUT_MS = 6_000;
-const PUBLISH_TIMEOUT_MS = 10_000;
 
 export function parseNwcConnection(value: string): NwcConnection {
   try {
@@ -96,226 +94,6 @@ function singleTag(event: Event, name: string): string | undefined {
   return tags.length === 1 ? tags[0]?.[1] : undefined;
 }
 
-function parseNwcEvent(raw: unknown): Event | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const ev = raw as Partial<Event>;
-  if (
-    typeof ev.id !== 'string'
-    || typeof ev.pubkey !== 'string'
-    || typeof ev.kind !== 'number'
-    || typeof ev.created_at !== 'number'
-    || !Array.isArray(ev.tags)
-    || typeof ev.content !== 'string'
-    || typeof ev.sig !== 'string'
-  ) {
-    return null;
-  }
-  return ev as Event;
-}
-
-export function createNwcWebSocketTransport(): NwcTransport {
-  const openSockets = new Set<WebSocket>();
-
-  const track = (ws: WebSocket): WebSocket => {
-    openSockets.add(ws);
-    ws.addEventListener('close', () => openSockets.delete(ws));
-    ws.addEventListener('error', () => openSockets.delete(ws));
-    return ws;
-  };
-
-  const safeClose = (ws: WebSocket | null) => {
-    if (!ws) return;
-    openSockets.delete(ws);
-    try {
-      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-        ws.close();
-      }
-    } catch {
-      // Ignore close errors.
-    }
-  };
-
-  return {
-    info(connection: NwcConnection): Promise<Event | null> {
-      return new Promise((resolve) => {
-        let settled = false;
-        let best: Event | null = null;
-        let remaining = connection.relays.length;
-        const sockets: WebSocket[] = [];
-
-        const finish = (result: Event | null) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          sockets.forEach(safeClose);
-          resolve(result);
-        };
-
-        const doneOne = () => {
-          remaining -= 1;
-          if (remaining <= 0) finish(best);
-        };
-
-        const timer = setTimeout(() => finish(best), INFO_TIMEOUT_MS);
-
-        for (const relayUrl of connection.relays) {
-          let ws: WebSocket;
-          try {
-            ws = track(new WebSocket(relayUrl));
-            sockets.push(ws);
-          } catch {
-            doneOne();
-            continue;
-          }
-          const subId = `nwc-info-${Math.random().toString(36).slice(2, 8)}`;
-          ws.onopen = () => {
-            try {
-              ws.send(JSON.stringify([
-                'REQ',
-                subId,
-                { kinds: [13_194], authors: [connection.walletPubkey], limit: 2 },
-              ]));
-            } catch {
-              safeClose(ws);
-              doneOne();
-            }
-          };
-          ws.onmessage = (msg) => {
-            try {
-              const payload = JSON.parse(String(msg.data)) as unknown;
-              if (!Array.isArray(payload)) return;
-              if (payload[0] === 'EVENT' && payload[1] === subId) {
-                const ev = parseNwcEvent(payload[2]);
-                if (ev && ev.kind === 13_194 && ev.pubkey === connection.walletPubkey) {
-                  if (!best || ev.created_at > best.created_at) {
-                    best = ev;
-                  }
-                }
-              } else if (payload[0] === 'EOSE' && payload[1] === subId) {
-                safeClose(ws);
-                if (best) finish(best);
-                else doneOne();
-              }
-            } catch {
-              // Ignore malformed relay frames.
-            }
-          };
-          ws.onerror = () => {
-            safeClose(ws);
-            doneOne();
-          };
-          ws.onclose = () => {
-            if (!settled && remaining > 0) {
-              // handled by onerror/EOSE
-            }
-          };
-        }
-      });
-    },
-
-    subscribe(connection: NwcConnection, filter: NwcFilter, onEvent: (event: Event) => void): () => void {
-      const sockets: WebSocket[] = [];
-      const seen = new Set<string>();
-      const subId = `nwc-sub-${Math.random().toString(36).slice(2, 8)}`;
-
-      for (const relayUrl of connection.relays) {
-        try {
-          const ws = track(new WebSocket(relayUrl));
-          sockets.push(ws);
-          ws.onopen = () => {
-            try {
-              ws.send(JSON.stringify(['REQ', subId, filter]));
-            } catch {
-              safeClose(ws);
-            }
-          };
-          ws.onmessage = (msg) => {
-            try {
-              const payload = JSON.parse(String(msg.data)) as unknown;
-              if (!Array.isArray(payload)) return;
-              if (payload[0] === 'EVENT' && payload[1] === subId) {
-                const ev = parseNwcEvent(payload[2]);
-                if (ev && !seen.has(ev.id)) {
-                  seen.add(ev.id);
-                  onEvent(ev);
-                }
-              }
-            } catch {
-              // Ignore malformed frames.
-            }
-          };
-        } catch {
-          // Skip invalid relay.
-        }
-      }
-
-      return () => {
-        for (const ws of sockets) {
-          try {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify(['CLOSE', subId]));
-            }
-          } catch {
-            // Ignore.
-          }
-          safeClose(ws);
-        }
-      };
-    },
-
-    async publish(connection: NwcConnection, event: Event): Promise<void> {
-      const attempts = connection.relays.map((relayUrl) => new Promise<void>((resolve, reject) => {
-        let settled = false;
-        let ws: WebSocket | null = null;
-        const finish = (err?: Error) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          safeClose(ws);
-          if (err) reject(err);
-          else resolve();
-        };
-        const timer = setTimeout(() => finish(new Error('timeout')), PUBLISH_TIMEOUT_MS);
-        try {
-          ws = track(new WebSocket(relayUrl));
-        } catch {
-          finish(new Error('connect failed'));
-          return;
-        }
-        ws.onopen = () => {
-          try {
-            ws?.send(JSON.stringify(['EVENT', event]));
-          } catch {
-            finish(new Error('send failed'));
-          }
-        };
-        ws.onmessage = (msg) => {
-          try {
-            const payload = JSON.parse(String(msg.data)) as unknown;
-            if (Array.isArray(payload) && payload[0] === 'OK' && payload[1] === event.id) {
-              if (payload[2] === true) finish();
-              else finish(new Error('rejected'));
-            }
-          } catch {
-            // Ignore.
-          }
-        };
-        ws.onerror = () => finish(new Error('socket error'));
-        ws.onclose = () => finish(new Error('socket closed'));
-      }));
-
-      await Promise.any(attempts);
-    },
-
-    close(): void {
-      for (const ws of [...openSockets]) {
-        safeClose(ws);
-      }
-      openSockets.clear();
-    },
-  };
-}
-
 function mapNwcErrorCode(code: unknown): string {
   const safeCode = typeof code === 'string' && /^[A-Z_]{1,40}$/.test(code) ? code : '';
   switch (safeCode) {
@@ -337,6 +115,12 @@ function mapNwcErrorCode(code: unknown): string {
   }
 }
 
+/** Loads the relay library only for people who use wallet connect. */
+export async function openNwcClient(connection: NwcConnection): Promise<NwcClient> {
+  const { createNwcRelayTransport } = await import('./nwcRelayTransport');
+  return new NwcClient(connection, createNwcRelayTransport());
+}
+
 export class NwcClient {
   private encryption: NwcEncryption | null = null;
   private methods = new Set<string>();
@@ -344,7 +128,7 @@ export class NwcClient {
 
   constructor(
     private readonly connection: NwcConnection,
-    private readonly transport: NwcTransport = createNwcWebSocketTransport(),
+    private readonly transport: NwcTransport,
     private readonly timeoutMs = 30_000,
   ) {
     this.secretCopy = new Uint8Array(connection.secret);

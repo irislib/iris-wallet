@@ -1,6 +1,8 @@
 import { createSharedLoginAppHelper, type SharedLoginAppHelper } from '@iris/identity/sharedLogin';
 import { encodeNpub } from '@iris/nostr-content';
+import { NostrRuntime, type NostrEvent, type NostrFilter } from 'nostr-pubsub';
 import { SocialGraph } from 'nostr-social-graph';
+import { verifyEvent } from 'nostr-tools/pure';
 import socialGraphBinUrl from '../assets/socialGraph.bin?url';
 import provenance from '../assets/socialGraphSnapshot.provenance.json';
 import { getMintCapabilitySummary } from './mintCapabilities';
@@ -94,6 +96,7 @@ export function setSharedLoginHelperForTests(next: SharedLoginAppHelper | null):
   sharedLoginHelper?.destroy();
   sharedLoginHelper = next;
   sharedLoginFlagInitialized = false;
+  cachedBaseBytes = null;
   cachedTrust = null;
   cachedViewerPubkey = null;
   cachedReviews = [];
@@ -184,162 +187,58 @@ export function canSignMintReview(activeIdentity: ActiveNostrIdentity | null): b
   return Boolean(nip07?.getPublicKey && nip07?.signEvent);
 }
 
-function querySingleRelay(
-  relayUrl: string,
-  filters: readonly Record<string, unknown>[],
-  timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<RawNostrEvent[]> {
-  return new Promise((resolve) => {
-    if (signal?.aborted) {
-      resolve([]);
-      return;
-    }
-    const events: RawNostrEvent[] = [];
-    let settled = false;
-    let ws: WebSocket | null = null;
-    let eoseCount = 0;
-
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-      try {
-        if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-          ws.close();
-        }
-      } catch {
-        // Ignore close errors
-      }
-      resolve(events);
-    };
-
-    const onAbort = () => finish();
-    signal?.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(finish, timeoutMs);
-
-    try {
-      ws = new WebSocket(relayUrl);
-    } catch {
-      finish();
-      return;
-    }
-
-    ws.onopen = () => {
-      try {
-        filters.forEach((filter, idx) => {
-          ws?.send(JSON.stringify(['REQ', `m${idx}`, filter]));
-        });
-      } catch {
-        finish();
-      }
-    };
-
-    ws.onmessage = (msg) => {
-      try {
-        const payload = JSON.parse(String(msg.data)) as unknown;
-        if (!Array.isArray(payload)) return;
-        if (payload[0] === 'EVENT' && payload[2] && typeof payload[2] === 'object') {
-          const ev = payload[2] as Partial<RawNostrEvent>;
-          if (
-            typeof ev.id === 'string'
-            && typeof ev.pubkey === 'string'
-            && typeof ev.kind === 'number'
-            && typeof ev.created_at === 'number'
-            && Array.isArray(ev.tags)
-            && typeof ev.content === 'string'
-          ) {
-            events.push(ev as RawNostrEvent);
-          }
-        } else if (payload[0] === 'EOSE') {
-          eoseCount += 1;
-          if (eoseCount >= filters.length) finish();
-        }
-      } catch {
-        // Ignore malformed relay messages
-      }
-    };
-
-    ws.onerror = () => finish();
-    ws.onclose = () => finish();
+/**
+ * Relays are not trusted: the runtime drops every event whose id, signature or
+ * filter does not match before this code sees it.
+ */
+async function withRelays<T>(relays: readonly string[], run: (runtime: NostrRuntime) => Promise<T>): Promise<T> {
+  // The wallet's page policy forbids WebAssembly, so ask for the plain verifier right away.
+  const runtime = new NostrRuntime({
+    relays,
+    verifyEvent,
+    onError: (error) => console.debug('Mint discovery relay:', error.message),
   });
+  try {
+    return await run(runtime);
+  } finally {
+    await runtime.close();
+  }
 }
 
-async function queryRelays(
-  relays: readonly string[],
-  filters: readonly Record<string, unknown>[],
+/**
+ * Everything the relays have by the deadline. A slow or broken relay only costs its own answers.
+ * Each filter is its own question: lists of hundreds of authors are too long to ask in one.
+ */
+function queryRelays(
+  runtime: NostrRuntime,
+  filters: NostrFilter[],
   timeoutMs: number,
   signal?: AbortSignal,
-  onRelayDone?: (completed: number, total: number) => void,
+  options: { wanted?: (event: NostrEvent) => boolean; onRelayDone?: () => void } = {},
 ): Promise<RawNostrEvent[]> {
-  if (relays.length === 0 || filters.length === 0) return [];
-  let completed = 0;
-  const perRelay = await Promise.all(
-    relays.map((relay) =>
-      querySingleRelay(relay, filters, timeoutMs, signal).then((result) => {
-        completed += 1;
-        onRelayDone?.(completed, relays.length);
-        return result;
-      }),
-    ),
-  );
-  const deduped = new Map<string, RawNostrEvent>();
-  for (const list of perRelay) {
-    for (const ev of list) {
-      if (!deduped.has(ev.id)) deduped.set(ev.id, ev);
-    }
-  }
-  return [...deduped.values()];
-}
-
-function publishToSingleRelay(
-  relayUrl: string,
-  event: RawNostrEvent,
-  timeoutMs = 5_000,
-): Promise<boolean> {
   return new Promise((resolve) => {
-    let settled = false;
-    let ws: WebSocket | null = null;
-    const finish = (ok: boolean) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try {
-        if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-          ws.close();
-        }
-      } catch {
-        // Ignore
-      }
-      resolve(ok);
+    const events = new Map<string, RawNostrEvent>();
+    const answered = new Map<string, number>();
+    let open = filters.length;
+    const finish = () => {
+      signal?.removeEventListener('abort', finish);
+      resolve([...events.values()]);
+      queueMicrotask(() => subscriptions.forEach((subscription) => subscription.close()));
     };
-    const timer = setTimeout(() => finish(false), timeoutMs);
-    try {
-      ws = new WebSocket(relayUrl);
-    } catch {
-      finish(false);
-      return;
-    }
-    ws.onopen = () => {
-      try {
-        ws?.send(JSON.stringify(['EVENT', event]));
-      } catch {
-        finish(false);
-      }
-    };
-    ws.onmessage = (msg) => {
-      try {
-        const data = JSON.parse(String(msg.data)) as unknown;
-        if (Array.isArray(data) && data[0] === 'OK' && data[1] === event.id) {
-          finish(Boolean(data[2]));
-        }
-      } catch {
-        // Ignore
-      }
-    };
-    ws.onerror = () => finish(false);
-    ws.onclose = () => finish(false);
+    signal?.addEventListener('abort', finish, { once: true });
+    const deadline = Date.now() + timeoutMs;
+    const subscriptions = filters.map((filter) => runtime.subscribe([filter], {
+      onEvent: (event) => events.set(event.id, event),
+      onSource: ({ id }) => {
+        answered.set(id, (answered.get(id) ?? 0) + 1);
+        if (answered.get(id) === filters.length) options.onRelayDone?.();
+      },
+      onEose: () => {
+        open -= 1;
+        if (open === 0) finish();
+      },
+    }, { cache: 'network-only', deadline, beforeVerify: options.wanted }));
+    if (signal?.aborted || filters.length === 0) finish();
   });
 }
 
@@ -356,7 +255,7 @@ async function loadBaseGraphBytes(signal?: AbortSignal): Promise<Uint8Array> {
 
 async function loadTrustContext(
   viewerPubkey: string | null,
-  relays: readonly string[],
+  runtime: NostrRuntime,
   signal?: AbortSignal,
 ): Promise<MintTrustContext> {
   if (cachedTrust && cachedViewerPubkey === viewerPubkey) {
@@ -370,7 +269,7 @@ async function loadTrustContext(
     // Pull the signed-in viewer's latest follow list (kind:3) and mute list (kind:10000)
     // directly from relays and merge them into the base graph so PPR roots at the viewer.
     const viewerEvents = await queryRelays(
-      relays,
+      runtime,
       [{ kinds: [3, 10000], authors: [viewerPubkey], limit: 4 }],
       VIEWER_GRAPH_TIMEOUT_MS,
       signal,
@@ -452,14 +351,14 @@ async function fetchSingleMintHttpInfo(url: string, signal?: AbortSignal): Promi
 }
 
 async function fetchReviewerProfiles(
-  relays: readonly string[],
+  runtime: NostrRuntime,
   pubkeys: readonly string[],
   signal?: AbortSignal,
 ): Promise<boolean> {
   const missing = [...new Set(pubkeys)].filter((pk) => !profileCache.has(pk)).slice(0, 60);
   if (missing.length === 0) return false;
   const events = await queryRelays(
-    relays,
+    runtime,
     [{ kinds: [0], authors: missing, limit: missing.length * 2 }],
     3_500,
     signal,
@@ -506,6 +405,14 @@ export async function discoverRecommendedMints(
   options: DiscoverMintsOptions = {},
 ): Promise<RankedMintDiscoveryResult> {
   const relays = resolveDiscoveryRelays(options.relays);
+  return withRelays(relays, (runtime) => discoverMintsFrom(runtime, relays.length, options));
+}
+
+async function discoverMintsFrom(
+  runtime: NostrRuntime,
+  relayCount: number,
+  options: DiscoverMintsOptions,
+): Promise<RankedMintDiscoveryResult> {
   const emitProgress = (next: MintDiscoveryProgress): void => {
     if (!options.signal?.aborted) {
       options.onProgress?.(next);
@@ -525,7 +432,7 @@ export async function discoverRecommendedMints(
 
   const identity = await detectActiveNostrIdentity();
   const viewerPubkey = identity?.pubkey ?? null;
-  const trust = await loadTrustContext(viewerPubkey, relays, options.signal);
+  const trust = await loadTrustContext(viewerPubkey, runtime, options.signal);
 
   const now = Date.now();
   const stale = options.forceRefresh || now - cachedLastFetchedAt > 120_000 || (cachedReviews.length === 0 && cachedNutzapLists.length === 0);
@@ -537,14 +444,14 @@ export async function discoverRecommendedMints(
       phase: 'querying-relays',
       progress: 0.16,
       completed: 0,
-      total: relays.length,
+      total: relayCount,
       startedAtMs: relayStartedAt,
       timeoutAtMs: relayTimeoutAt,
       label: 'Querying Nostr relays',
     });
 
     const topAuthors = trust.topAuthors(600);
-    const filters: Record<string, unknown>[] = [
+    const filters: NostrFilter[] = [
       { kinds: [38000], '#k': ['38172'], limit: 500 },
       { kinds: [38172], limit: 200 },
     ];
@@ -556,23 +463,23 @@ export async function discoverRecommendedMints(
       }
     }
 
-    const events = await queryRelays(
-      relays,
-      filters,
-      RELAY_QUERY_TIMEOUT_MS,
-      options.signal,
-      (completed, total) => {
+    let relaysDone = 0;
+    const events = await queryRelays(runtime, filters, RELAY_QUERY_TIMEOUT_MS, options.signal, {
+      // Mints announce themselves; everything else only counts from people the viewer's network trusts.
+      wanted: (event) => event.kind === 38172 || trust.evaluateAuthor(event.pubkey) !== null,
+      onRelayDone: () => {
+        relaysDone = Math.min(relayCount, relaysDone + 1);
         emitProgress({
           phase: 'querying-relays',
-          progress: 0.16 + 0.44 * (total > 0 ? completed / total : 1),
-          completed,
-          total,
+          progress: 0.16 + 0.44 * (relaysDone / relayCount),
+          completed: relaysDone,
+          total: relayCount,
           startedAtMs: relayStartedAt,
           timeoutAtMs: relayTimeoutAt,
           label: 'Querying Nostr relays',
         });
       },
-    );
+    });
     const reviews: RawNostrEvent[] = [];
     const nutzaps: RawNostrEvent[] = [];
     const announcements: RawNostrEvent[] = [];
@@ -642,7 +549,7 @@ export async function discoverRecommendedMints(
       }
     });
 
-    const profileTask = fetchReviewerProfiles(relays, reviewerPubkeys, options.signal).then((changed) => {
+    const profileTask = fetchReviewerProfiles(runtime, reviewerPubkeys, options.signal).then((changed) => {
       if (changed && !options.signal?.aborted) {
         ranked = buildRankedSnapshot(trust);
         options.onUpdate?.(ranked);
@@ -712,19 +619,23 @@ export async function publishMintReview(input: {
     signed = await nip07.signEvent(draft);
   }
 
-  const results = await Promise.all(relays.map((relay) => publishToSingleRelay(relay, signed)));
-  const publishedRelays = results.filter(Boolean).length;
-  if (publishedRelays === 0) {
-    throw new Error('No Nostr relay accepted the review event.');
-  }
+  return withRelays(relays, async (runtime) => {
+    // One request per relay, because the person is told how many accepted it.
+    const results = await Promise.all(relays.map((relay) =>
+      runtime.publish(signed as NostrEvent, { relays: [relay], requireAck: true, queue: false }).then((result) => result.remoteAccepted, () => false)));
+    const publishedRelays = results.filter(Boolean).length;
+    if (publishedRelays === 0) {
+      throw new Error('No Nostr relay accepted the review event.');
+    }
 
-  // Inject immediately into local cache so UI updates right away
-  cachedReviews = [
-    ...cachedReviews.filter((ev) => ev.id !== signed.id),
-    signed,
-  ];
+    // Inject immediately into local cache so UI updates right away
+    cachedReviews = [
+      ...cachedReviews.filter((ev) => ev.id !== signed.id),
+      signed,
+    ];
 
-  const trust = cachedTrust ?? await loadTrustContext(identity.pubkey, relays);
-  const ranked = buildRankedSnapshot(trust);
-  return { event: signed, publishedRelays, ranked };
+    const trust = cachedTrust ?? await loadTrustContext(identity.pubkey, runtime);
+    const ranked = buildRankedSnapshot(trust);
+    return { event: signed, publishedRelays, ranked };
+  });
 }

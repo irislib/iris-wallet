@@ -32,6 +32,7 @@
     "@iris/svelte-ui": "https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.45/iris-svelte-ui-0.2.1.tgz",
     "@iris/wallet": "https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.48/iris-wallet-0.2.2.tgz",
     "@scure/bip39": "^2.0.1",
+    "nostr-pubsub": "https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.55/nostr-pubsub-0.5.55.tgz",
     "nostr-social-graph": "https://github.com/mmalmi/nostr-social-graph/releases/download/v4.4.2/nostr-social-graph-4.4.2.tgz",
     "nostr-tools": "^2.26.1",
     "qrcode": "^1.5.4",

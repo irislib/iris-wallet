@@ -7,7 +7,7 @@ import type {
   WalletSnapshot,
   WalletSummary,
 } from '../lib/walletTypes';
-import { NwcClient, nwcSourceUrl, parseNwcConnection } from './nwcClient';
+import { nwcSourceUrl, openNwcClient, parseNwcConnection } from './nwcClient';
 import {
   createNwcWalletRecord,
   type NwcWalletRecord,
@@ -83,7 +83,7 @@ export async function connectAndSaveNwcWallet(input: {
   uri: string;
 }): Promise<{ record: NwcWalletRecord; summary: WalletSummary }> {
   const connection = parseNwcConnection(input.uri);
-  const client = new NwcClient(connection);
+  const client = await openNwcClient(connection);
   try {
     const info = await client.connect();
     let alias: string | undefined;
@@ -153,7 +153,7 @@ export async function fetchNwcSnapshot(
   active: boolean,
 ): Promise<WalletSnapshot> {
   const connection = parseNwcConnection(record.nwcUri);
-  const client = new NwcClient(connection);
+  const client = await openNwcClient(connection);
   try {
     const info = await client.connect();
     const [balanceBits, history] = await Promise.all([
@@ -202,7 +202,10 @@ async function payNwcInvoice(
   inFlightNwcIntents.add(key);
 
   const connection = parseNwcConnection(record.nwcUri);
-  const client = new NwcClient(connection);
+  const client = await openNwcClient(connection).catch((error: unknown) => {
+    inFlightNwcIntents.delete(key); // nothing was sent, so trying again is safe
+    throw error;
+  });
   try {
     await client.connect();
     const res = await client.payInvoice(invoice);
@@ -270,7 +273,7 @@ export async function handleNwcWalletCommand(
     case 'wallet:createMintInvoice': {
       const amountBits = assertBits(request.amountBits);
       const connection = parseNwcConnection(record.nwcUri);
-      const client = new NwcClient(connection);
+      const client = await openNwcClient(connection);
       try {
         await client.connect();
         const created = await client.makeInvoice(amountBits);

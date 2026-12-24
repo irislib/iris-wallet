@@ -17,8 +17,9 @@ export function createNwcRelayTransport(): NwcTransport {
     verifyEvent,
     maxFiltersPerBatch: 1, // wallet relays can be small and simple: one question per request
     maxReconnectDelayMs: 2_000, // a person who tries again should not be refused for a minute
+    historyTimeoutMs: INFO_TIMEOUT_MS, // also how long a slow relay may take to connect
     publishTimeoutMs: PUBLISH_TIMEOUT_MS,
-    onError: () => undefined,
+    onError: (error) => console.debug('Wallet connect relay:', error.message),
   }));
 
   return {

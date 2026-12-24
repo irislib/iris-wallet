@@ -196,6 +196,7 @@ async function withRelays<T>(relays: readonly string[], run: (runtime: NostrRunt
   const runtime = new NostrRuntime({
     relays,
     verifyEvent,
+    historyTimeoutMs: RELAY_QUERY_TIMEOUT_MS, // also how long a slow relay may take to connect
     onError: (error) => console.debug('Mint discovery relay:', error.message),
   });
   try {

@@ -17,6 +17,7 @@ class WalletRelay {
   static readonly CLOSED = 3;
   static log: string[] = [];
   static accept = true;
+  static connectMs = 1;
   static answer: (request: Event) => unknown[] = () => [];
   readyState = 0;
   onopen: (() => void) | null = null;
@@ -27,7 +28,7 @@ class WalletRelay {
 
   constructor(readonly url: string) {
     WalletRelay.log.push('open');
-    setTimeout(() => { this.readyState = 1; this.onopen?.(); }, 1);
+    setTimeout(() => { this.readyState = 1; this.onopen?.(); }, WalletRelay.connectMs);
   }
   private say(frame: unknown[]): void {
     this.onmessage?.({ data: JSON.stringify(frame) });
@@ -80,6 +81,7 @@ function connect(timeoutMs = 400) {
 afterEach(() => {
   WalletRelay.log = [];
   WalletRelay.accept = true;
+  WalletRelay.connectMs = 1;
   WalletRelay.answer = () => [];
   Object.defineProperty(globalThis, 'WebSocket', { configurable: true, value: originalWebSocket });
 });
@@ -101,6 +103,13 @@ describe('wallet connect over nostr-pubsub', () => {
     expect((await Promise.all([1, 2, 3].map(() => client.getBalanceBits()))).sort()).toEqual([1, 2, 3]);
     transport.close();
   });
+
+  it('waits for a relay that takes a few seconds to connect', async () => {
+    const { client, transport } = connect();
+    WalletRelay.connectMs = 4_000;
+    expect((await client.connect()).methods).toContain('pay_invoice');
+    transport.close();
+  }, 10_000);
 
   it('ignores an answer the wallet did not sign', async () => {
     const { client, transport } = connect();

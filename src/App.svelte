@@ -383,17 +383,32 @@
     sendIntentId = '';
   }
 
+  const UNREADABLE_CODE = 'This payment code could not be read. Check that you copied all of it.';
+  const USED_CODE = 'This payment code was already used, so its money is gone.';
+  let receiveAsk = 0;
+  /** Whoever pastes a whole code wants the money, not another button. A mint they don't use yet is asked about first. */
   async function inspectReceiveToken(raw: string): Promise<void> {
+    const asked = ++receiveAsk;
     receiveTokenInput = raw;
     receivePreview = null;
     receivePreviewError = '';
-    const trimmed = raw.trim();
-    if (!trimmed.startsWith('cashu')) return;
+    if (!raw.trim()) return;
+    // Also from inside a message.
+    const token = raw.match(/cashu[AB][A-Za-z0-9_-]+={0,2}/)?.[0];
+    let preview: WalletTokenPreview | null = null;
     try {
-      receivePreview = await walletTopLevelApi.inspectToken(selectedWalletId, trimmed);
-    } catch (error) {
-      receivePreviewError = errorText(error);
+      if (token) preview = await walletTopLevelApi.inspectToken(selectedWalletId, token);
+    } catch {
+      // A code that was cut off stays in its field.
     }
+    if (asked !== receiveAsk) return;
+    if (!token || !preview) {
+      receivePreviewError = UNREADABLE_CODE;
+      return;
+    }
+    receiveTokenInput = token;
+    receivePreview = preview;
+    if (preview.trusted) await submitReceiveToken(true);
   }
 
   async function pasteReceiveToken(): Promise<void> {
@@ -401,7 +416,7 @@
       const text = await navigator.clipboard.readText();
       await inspectReceiveToken(text);
     } catch {
-      receivePreviewError = 'Clipboard read was denied. Paste the token into the box.';
+      receivePreviewError = 'Your browser did not allow that. Paste the code into the box.';
     }
   }
 
@@ -416,7 +431,7 @@
       receiveOpen = false;
       setNotice('ok', `Received ${formatSats(result.amountBits)} sats from ${mintHost(result.mintUrl)}.`);
     } catch (error) {
-      receivePreviewError = errorText(error);
+      receivePreviewError = /already (been )?(spent|claimed|used)/i.test(errorText(error)) ? USED_CODE : errorText(error);
     } finally {
       receiveBusy = false;
     }
@@ -492,11 +507,25 @@
   function handleInvoiceInput(value: string): void {
     sendInvoiceInput = value;
     sendError = '';
-    sendQuote = null;
-    sendIntentId = '';
+    dropQuote();
     const trimmed = value.trim().replace(/^lightning:/i, '');
     const msat = trimmed ? parseBolt11Millisats(trimmed) : null;
     sendInvoiceBits = msat && msat > 0 && msat % 1000 === 0 ? msat / 1000 : null;
+    // The fee is looked up at once; paying stays its own press.
+    if (sendInvoiceBits !== null) void prepareLightningSend();
+  }
+
+  let payPressed = false;
+  /** An invoice that was looked up but not paid no longer holds money back. A payment that was started is left alone. */
+  function dropQuote(): void {
+    const quote = sendQuote;
+    sendQuote = null;
+    sendIntentId = '';
+    if (quote && !payPressed) void walletTopLevelApi.cancelOperation(selectedWalletId, quote.operationId, 'melt').catch(() => {});
+  }
+  function closeSend(): void {
+    if (!sendBusy) dropQuote();
+    sendOpen = false;
   }
 
   async function prepareLightningSend(): Promise<void> {
@@ -519,6 +548,9 @@
       if (res.status === 'prepared') {
         sendQuote = res;
         sendIntentId = intentId;
+        payPressed = false;
+        // The window was closed while the fee was looked up.
+        if (!sendOpen) dropQuote();
       } else {
         snapshot = await walletTopLevelApi.getSnapshot(selectedWalletId);
         sendOpen = false;
@@ -533,6 +565,7 @@
 
   async function executeLightningSend(): Promise<void> {
     if (!sendIntentId) return;
+    payPressed = true;
     sendError = '';
     sendBusy = true;
     try {
@@ -1534,26 +1567,8 @@
       {/if}
 
       {#if receiveMode === 'ecash'}
-        <div class="field">
-          <label for="receive-token-input">Payment code (Cashu token)</label>
-          <textarea
-            id="receive-token-input"
-            class="textarea"
-            data-testid="receive-ecash-input"
-            placeholder="cashuA... or cashuB..."
-            value={receiveTokenInput}
-            on:input={(e) => void inspectReceiveToken(e.currentTarget.value)}
-          ></textarea>
-        </div>
-
-        <div class="actions" style="justify-content: flex-start; margin-top: 0;">
-          <button type="button" class="btn btn-secondary btn-sm" data-testid="receive-ecash-paste" on:click={() => void pasteReceiveToken()}>
-            Paste
-          </button>
-        </div>
-
         {#if receivePreview}
-          <div class="notice info">
+          <div class="notice info" data-testid="receive-preview">
             <div>
               <strong>{mintHost(receivePreview.mintUrl)}</strong>
               {#if receivePreview.amountBits !== undefined}
@@ -1567,26 +1582,51 @@
               {/if}
             </div>
           </div>
-        {/if}
+          {#if receivePreviewError}
+            <div class="notice error" role="alert" data-testid="receive-error">{receivePreviewError}</div>
+          {/if}
+          {#if receiveBusy}
+            <p class="row-sub" role="status">Adding the money to your wallet…</p>
+          {:else}
+            {#if receivePreviewError !== USED_CODE}
+              <button type="button" class="btn btn-primary" data-testid="receive-ecash-submit" on:click={() => void submitReceiveToken(true)}>
+                {receivePreview.trusted ? 'Try again' : 'Add mint and receive'}
+              </button>
+            {/if}
+            <button type="button" class="btn btn-secondary" data-testid="receive-ecash-other" on:click={() => void inspectReceiveToken('')}>Use another code</button>
+          {/if}
+        {:else}
+          <div class="field">
+            <label for="receive-token-input">Payment code (Cashu token)</label>
+            <textarea
+              id="receive-token-input"
+              class="textarea"
+              data-testid="receive-ecash-input"
+              placeholder="Paste it here"
+              value={receiveTokenInput}
+              on:input={(e) => void inspectReceiveToken(e.currentTarget.value)}
+            ></textarea>
+          </div>
 
-        {#if receivePreviewError}
-          <div class="notice error" role="alert" data-testid="receive-error">{receivePreviewError}</div>
+          <div class="actions" style="justify-content: flex-start; margin-top: 0;">
+            <button type="button" class="btn btn-secondary btn-sm" data-testid="receive-ecash-paste" on:click={() => void pasteReceiveToken()}>
+              Paste
+            </button>
+          </div>
+          {#if receivePreviewError}
+            <div class="notice error" role="alert" data-testid="receive-error">{receivePreviewError}</div>
+          {:else}
+            <p class="row-sub">The money goes straight into your wallet.</p>
+          {/if}
         {/if}
-
-        <button
-          type="button"
-          class="btn btn-primary"
-          data-testid="receive-ecash-submit"
-          disabled={receiveBusy || !receiveTokenInput.trim()}
-          on:click={() => void submitReceiveToken(true)}
-        >
-          {receiveBusy ? 'Receiving…' : receivePreview && !receivePreview.trusted ? 'Add mint and receive' : 'Receive'}
-        </button>
       {:else if receiveInvoice}
         {#if receiveQr}
           <div class="qr-box"><img src={receiveQr} alt="Lightning invoice QR code" /></div>
         {/if}
-        <textarea class="textarea" data-testid="receive-lightning-invoice" readonly value={receiveInvoice.invoice}></textarea>
+        <details>
+          <summary>Show as text</summary>
+          <textarea class="textarea" data-testid="receive-lightning-invoice" readonly value={receiveInvoice.invoice}></textarea>
+        </details>
         {#if receiveNotice}
           <div
             class={`notice ${receiveNotice.tone}`}
@@ -1672,11 +1712,11 @@
 
 {#if sendOpen}
   <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-  <div class="modal-backdrop" on:click|self={() => sendOpen = false}>
+  <div class="modal-backdrop" on:click|self={closeSend}>
     <div class="modal" role="dialog" aria-label="Send sats" data-testid="send-modal">
       <div class="modal-header">
         <h2>Send</h2>
-        <button type="button" class="icon-btn" aria-label="Close" on:click={() => sendOpen = false}>×</button>
+        <button type="button" class="icon-btn" aria-label="Close" on:click={closeSend}>×</button>
       </div>
 
       {#if !isNwcActive}
@@ -1695,7 +1735,10 @@
           {#if sentTokenQr}
             <div class="qr-box"><img src={sentTokenQr} alt="Payment code" /></div>
           {/if}
-          <textarea class="textarea" data-testid="send-ecash-token" readonly value={sentToken.token}></textarea>
+          <details>
+            <summary>Show as text</summary>
+            <textarea class="textarea" data-testid="send-ecash-token" readonly value={sentToken.token}></textarea>
+          </details>
           {#if sendError}
             <div class="notice error" role="alert" data-testid="send-error">{sendError}</div>
           {/if}
@@ -1703,7 +1746,7 @@
             <button type="button" class="btn btn-primary" on:click={() => void copyText('token', sentToken?.token ?? '')}>
               {copiedField === 'token' ? 'Copied' : 'Copy code'}
             </button>
-            <button type="button" class="btn btn-secondary" on:click={() => sendOpen = false}>Done</button>
+            <button type="button" class="btn btn-secondary" on:click={closeSend}>Done</button>
           </div>
         {:else}
           <div class="field">
@@ -1731,17 +1774,22 @@
           </button>
         {/if}
       {:else}
-        <div class="field">
-          <label for="send-invoice">Lightning invoice</label>
-          <textarea
-            id="send-invoice"
-            class="textarea"
-            data-testid="send-lightning-input"
-            placeholder="lnbc..."
-            value={sendInvoiceInput}
-            on:input={(e) => handleInvoiceInput(e.currentTarget.value)}
-          ></textarea>
-        </div>
+        {#if sendInvoiceBits === null}
+          <div class="field">
+            <label for="send-invoice">Lightning invoice</label>
+            <textarea
+              id="send-invoice"
+              class="textarea"
+              data-testid="send-lightning-input"
+              placeholder="Paste it here"
+              value={sendInvoiceInput}
+              on:input={(e) => handleInvoiceInput(e.currentTarget.value)}
+            ></textarea>
+          </div>
+          <p class="row-sub" role={sendInvoiceInput.trim() ? 'alert' : undefined}>
+            {sendInvoiceInput.trim() ? 'This is not a whole Lightning invoice with an amount in sats. Check that you copied all of it.' : 'You see the amount and the fee before you pay.'}
+          </p>
+        {/if}
 
         {#if sendInvoiceBits !== null}
           <div class="notice info">Invoice amount: <strong>{formatSats(sendInvoiceBits)} sats</strong></div>
@@ -1765,9 +1813,14 @@
           {#if sendError}
             <div class="notice error" role="alert" data-testid="send-error">{sendError}</div>
           {/if}
-          <button type="button" class="btn btn-primary" data-testid="send-lightning-prepare" disabled={sendBusy || sendInvoiceBits === null} on:click={() => void prepareLightningSend()}>
-            {sendBusy ? 'Quoting…' : isNwcActive ? 'Prepare payment' : 'Check fee & prepare'}
-          </button>
+          {#if sendBusy}
+            <p class="row-sub" role="status">Looking up the fee…</p>
+          {:else if sendInvoiceBits !== null}
+            <button type="button" class="btn btn-primary" data-testid="send-lightning-prepare" on:click={() => void prepareLightningSend()}>Try again</button>
+          {/if}
+        {/if}
+        {#if sendInvoiceBits !== null && !sendBusy}
+          <button type="button" class="btn btn-secondary" data-testid="send-lightning-other" on:click={() => handleInvoiceInput('')}>Use another invoice</button>
         {/if}
       {/if}
     </div>

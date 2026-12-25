@@ -90,7 +90,6 @@ test('full Cashu UI flow against real local cdk-mintd + fakewallet Lightning bac
     await alice.getByTestId('wallet-send').click();
     await aliceSend.getByTestId('send-lightning-tab').click();
     await aliceSend.getByTestId('send-lightning-input').fill(bobInvoice);
-    await aliceSend.getByTestId('send-lightning-prepare').click();
     await expect(aliceSend.getByTestId('send-lightning-quote')).toBeVisible({ timeout: 15_000 });
     await aliceSend.getByTestId('send-lightning-pay').click();
     await expect(aliceSend).toHaveCount(0, { timeout: 20_000 });

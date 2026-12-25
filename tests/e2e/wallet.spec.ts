@@ -24,6 +24,7 @@ test('receives ecash token, persists across reload, reveals backup phrase, and s
     'access-control-allow-origin': '*',
     'access-control-allow-headers': 'content-type',
   };
+  let usedUp = false;
   await page.context().route(`${mintUrl}/**`, async (route) => {
     const request = route.request();
     const pathname = new URL(request.url()).pathname;
@@ -44,6 +45,10 @@ test('receives ecash token, persists across reload, reveals backup phrase, and s
       return;
     }
     if (pathname === '/v1/swap' && request.method() === 'POST') {
+      if (usedUp) {
+        await route.fulfill({ status: 400, json: { code: 11001, detail: 'Token already spent.' }, headers });
+        return;
+      }
       const { outputs } = request.postDataJSON();
       await route.fulfill({
         json: { signatures: outputs.map((out: { id: string; amount: number; B_: string }) => ({ id: out.id, amount: out.amount, C_: out.B_ })) },
@@ -61,13 +66,37 @@ test('receives ecash token, persists across reload, reveals backup phrase, and s
 
   // Receive fixture token (also trusts mint on receive).
   await page.getByTestId('wallet-receive').click();
-  await page.getByTestId('receive-ecash-input').fill(token);
+  await page.getByTestId('receive-ecash-input').fill(token.slice(0, 40));
+  await expect(page.getByTestId('receive-error')).toContainText('could not be read');
+  await expect(page.getByTestId('receive-ecash-submit')).toHaveCount(0);
+  await page.getByTestId('receive-ecash-input').fill(`Here you go: ${token}`);
+  // The long code gives way to what it is worth, and a new mint is asked about once.
+  await expect(page.getByTestId('receive-ecash-input')).toHaveCount(0);
+  await expect(page.getByTestId('receive-preview')).toContainText('1 sats');
   await page.getByTestId('receive-ecash-submit').click();
   await expect.poll(displayedSats).toBe('1');
 
+  // From a mint this person uses, a pasted code is collected without another press.
+  await page.getByTestId('wallet-receive').click();
+  await page.getByTestId('receive-ecash-input').fill(token);
+  await expect(page.getByTestId('receive-modal')).toHaveCount(0, { timeout: 10_000 });
+  await expect.poll(displayedSats).toBe('2');
+
+  // One that was used already says so, without showing the code again.
+  usedUp = true;
+  await page.getByTestId('wallet-receive').click();
+  await page.getByTestId('receive-ecash-input').fill(token);
+  await expect(page.getByTestId('receive-error')).toContainText('already used', { timeout: 10_000 });
+  await expect(page.getByTestId('receive-ecash-submit')).toHaveCount(0);
+  if (process.env.WALLET_SHOTS) await page.screenshot({ path: `${process.env.WALLET_SHOTS}/iw-again.png` });
+  await page.getByTestId('receive-ecash-other').click();
+  await expect(page.getByTestId('receive-ecash-input')).toHaveValue('');
+  if (process.env.WALLET_SHOTS) await page.screenshot({ path: `${process.env.WALLET_SHOTS}/iw-empty.png` });
+  await page.getByRole('button', { name: 'Close' }).click();
+
   // Reload and confirm IndexedDB persistence.
   await page.reload();
-  await expect.poll(displayedSats).toBe('1');
+  await expect.poll(displayedSats).toBe('2');
   await expect(balance).toHaveAttribute('data-unit', 'sat');
 
   // Open Settings & Backup modal from header gear button, reveal 12-word phrase, verify fiat currency selector.
@@ -88,14 +117,14 @@ test('receives ecash token, persists across reload, reveals backup phrase, and s
   await page.getByTestId('create-wallet-submit').click();
   await expect.poll(displayedSats).toBe('0');
 
-  // Switch back to Main Wallet via header dropdown and confirm 1 sat is still there.
+  // Switch back to Main Wallet via header dropdown and confirm the 2 sats are still there.
   await page.getByTestId('wallet-selector').click();
   await page.locator('[data-testid="wallet-option"][data-wallet-id="default"]').click();
-  await expect.poll(displayedSats).toBe('1');
+  await expect.poll(displayedSats).toBe('2');
 
   // Verify /embed shows balance + Receive/Send + Back up link, and NEVER exposes seed reveal or settings modal.
   await page.goto('/embed.html?theme=dark#backup');
-  await expect.poll(displayedSats).toBe('1');
+  await expect.poll(displayedSats).toBe('2');
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await expect(page.getByTestId('wallet-settings-btn')).toHaveCount(0);
   await expect(page.getByTestId('backup-reveal')).toHaveCount(0);
@@ -488,7 +517,6 @@ test('connects an NWC wallet, views balance/history, creates and pays Lightning 
     await page.getByTestId('wallet-send').click();
     await expect(page.getByTestId('send-ecash-tab')).toHaveCount(0);
     await page.getByTestId('send-lightning-input').fill(invoice21Sats);
-    await page.getByTestId('send-lightning-prepare').click();
     await page.getByTestId('send-lightning-pay').click();
     await expect.poll(displayedSats, { timeout: 15_000 }).toBe('478');
 
@@ -841,12 +869,11 @@ test('Cashu Lightning receive/send, ecash send/reclaim, and visible modal errors
   await page.getByTestId('wallet-send').click();
   await sendModal.getByTestId('send-lightning-tab').click();
   await sendModal.getByTestId('send-lightning-input').fill(invoice2Sat);
-  await sendModal.getByTestId('send-lightning-prepare').click();
   await expect(sendModal.getByTestId('send-error')).toBeVisible({ timeout: 10_000 });
   await expect(sendModal.getByTestId('send-error')).toContainText(/balance is too low/i);
 
+  await sendModal.getByTestId('send-lightning-other').click();
   await sendModal.getByTestId('send-lightning-input').fill(invoice1Sat);
-  await sendModal.getByTestId('send-lightning-prepare').click();
   await expect(sendModal.getByTestId('send-lightning-quote')).toBeVisible({ timeout: 10_000 });
   await sendModal.getByTestId('send-lightning-pay').click();
   await expect(sendModal).toHaveCount(0, { timeout: 10_000 });

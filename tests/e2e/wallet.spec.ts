@@ -834,7 +834,7 @@ test('Cashu Lightning receive/send, ecash send/reclaim, and visible modal errors
   await expect.poll(displayedSats).toBe('0');
 
   await page.getByTestId('wallet-tab-activity').click();
-  await page.getByRole('button', { name: 'Reclaim' }).first().click();
+  await page.getByRole('button', { name: 'Take back' }).first().click();
   await expect.poll(displayedSats, { timeout: 10_000 }).toBe('1');
 
   // 7. Send Lightning (melt): insufficient balance error renders INSIDE modal, then 1-sat invoice quotes & pays

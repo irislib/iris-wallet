@@ -1030,19 +1030,17 @@
             <span class="mint-dot active" aria-hidden="true"></span>
             {activeMint.name}
           </button>
-        {:else}
+        {:else if trustedMints.length > 0}
           <span class="badge">{trustedMints.length} {trustedMints.length === 1 ? 'mint' : 'mints'}</span>
         {/if}
-        {#if persistedStorage === true}
-          <span class="badge ok">Persistent storage</span>
-        {:else if persistedStorage === false}
+        {#if persistedStorage === false && (snapshot.history.length > 0 || snapshot.spendableBits > 0)}
           {#if isFramed}
             <a href={backupDeepLink} target="_blank" rel="noopener noreferrer" class="badge warn" style="text-decoration: none;">
-              Back up phrase
+              Back up wallet
             </a>
           {:else}
             <button type="button" class="badge warn badge-btn" on:click={openSettingsModal}>
-              Back up phrase
+              Back up wallet
             </button>
           {/if}
         {/if}
@@ -1093,7 +1091,7 @@
         {#if isNwcActive}
           No Lightning activity yet. Use Receive or Send to pay Lightning invoices.
         {:else}
-          No wallet activity yet. Add a mint or paste a Cashu token to get started.
+          Nothing here yet. Choose Receive to add money.
         {/if}
       </div>
     {:else}
@@ -1102,7 +1100,7 @@
           <div class="row">
             <div class="row-main">
               <span class="row-title">
-                {item.kind === 'mint' ? 'Lightning receive' : item.kind === 'melt' ? 'Lightning send' : item.kind === 'receive' ? 'Cashu receive' : 'Cashu send'}
+                {item.kind === 'mint' ? 'Added from Lightning' : item.kind === 'melt' ? 'Lightning payment' : item.kind === 'receive' ? 'Received' : 'Sent'}
               </span>
               <span class="row-sub">
                 {mintHost(item.mintUrl)} · {item.state} · {formatTime(item.createdAt)}
@@ -1113,7 +1111,7 @@
                 {item.kind === 'mint' || item.kind === 'receive' ? '+' : '−'}{formatSats(item.amountBits)}
               </span>
               {#if item.operationId && item.kind === 'send' && (item.state === 'pending' || item.state === 'prepared')}
-                <button type="button" class="btn btn-secondary btn-sm" on:click={() => void reclaimOrCancel(item.operationId!, 'send')}>Reclaim</button>
+                <button type="button" class="btn btn-secondary btn-sm" on:click={() => void reclaimOrCancel(item.operationId!, 'send')}>Take back</button>
               {:else if item.operationId && (item.kind === 'mint' || item.kind === 'melt') && (item.state === 'pending' || item.state === 'prepared')}
                 <button type="button" class="btn btn-secondary btn-sm" on:click={() => void refreshOperation(item.operationId!, item.kind === 'mint' ? 'mint' : 'melt')}>Refresh</button>
               {/if}
@@ -1527,7 +1525,7 @@
       {#if !isNwcActive}
         <div class="seg">
           <button type="button" class:active={receiveMode === 'ecash'} data-testid="receive-ecash-tab" on:click={() => { receiveMode = 'ecash'; receiveNotice = null; }}>
-            Cashu token
+            Payment code
           </button>
           <button type="button" class:active={receiveMode === 'lightning'} data-testid="receive-lightning-tab" on:click={() => { receiveMode = 'lightning'; receiveNotice = null; }}>
             Lightning
@@ -1537,7 +1535,7 @@
 
       {#if receiveMode === 'ecash'}
         <div class="field">
-          <label for="receive-token-input">Paste Cashu token</label>
+          <label for="receive-token-input">Payment code (Cashu token)</label>
           <textarea
             id="receive-token-input"
             class="textarea"
@@ -1565,7 +1563,7 @@
                 <div class="row-sub">“{receivePreview.memo}”</div>
               {/if}
               {#if !receivePreview.trusted}
-                <div class="row-sub" style="color: var(--warn);">New or untrusted mint — receiving will trust it.</div>
+                <div class="row-sub" style="color: var(--warn);">You haven’t used this mint before. Receiving the money adds it to your mints.</div>
               {/if}
             </div>
           </div>
@@ -1582,7 +1580,7 @@
           disabled={receiveBusy || !receiveTokenInput.trim()}
           on:click={() => void submitReceiveToken(true)}
         >
-          {receiveBusy ? 'Receiving…' : receivePreview && !receivePreview.trusted ? 'Trust mint & receive' : 'Receive token'}
+          {receiveBusy ? 'Receiving…' : receivePreview && !receivePreview.trusted ? 'Add mint and receive' : 'Receive'}
         </button>
       {:else if receiveInvoice}
         {#if receiveQr}
@@ -1608,7 +1606,8 @@
         </div>
       {:else}
         {#if !isNwcActive && trustedMints.length === 0}
-          <div class="notice error" role="alert" data-testid="receive-error">Add and trust a mint in the Mints tab before creating a Lightning invoice.</div>
+          <div class="notice info" data-testid="receive-needs-mint">First choose a mint, the service that keeps the money until you spend it.</div>
+          <button type="button" class="btn btn-primary" data-testid="receive-choose-mint" on:click={() => { receiveOpen = false; activeTab = 'mints'; }}>Choose a mint</button>
         {:else if isNwcActive && !nwcCanMakeInvoice}
           <div class="notice info">This NWC connection does not permit creating invoices (<code>make_invoice</code>).</div>
         {:else}
@@ -1683,7 +1682,7 @@
       {#if !isNwcActive}
         <div class="seg">
           <button type="button" class:active={sendMode === 'ecash'} data-testid="send-ecash-tab" on:click={() => { sendMode = 'ecash'; sendError = ''; }}>
-            Cashu token
+            Payment code
           </button>
           <button type="button" class:active={sendMode === 'lightning'} data-testid="send-lightning-tab" on:click={() => { sendMode = 'lightning'; sendError = ''; }}>
             Lightning
@@ -1694,7 +1693,7 @@
       {#if sendMode === 'ecash'}
         {#if sentToken}
           {#if sentTokenQr}
-            <div class="qr-box"><img src={sentTokenQr} alt="Cashu token QR code" /></div>
+            <div class="qr-box"><img src={sentTokenQr} alt="Payment code" /></div>
           {/if}
           <textarea class="textarea" data-testid="send-ecash-token" readonly value={sentToken.token}></textarea>
           {#if sendError}
@@ -1702,15 +1701,15 @@
           {/if}
           <div class="actions" style="justify-content: space-between;">
             <button type="button" class="btn btn-primary" on:click={() => void copyText('token', sentToken?.token ?? '')}>
-              {copiedField === 'token' ? 'Copied' : 'Copy token'}
+              {copiedField === 'token' ? 'Copied' : 'Copy code'}
             </button>
             <button type="button" class="btn btn-secondary" on:click={() => sendOpen = false}>Done</button>
           </div>
         {:else}
           <div class="field">
-            <label for="send-mint">Mint (optional — auto picks funded mint)</label>
+            <label for="send-mint">Take it from</label>
             <select id="send-mint" class="select" bind:value={sendMintUrl}>
-              <option value="">Auto ({formatSats(snapshot.spendableBits)} sats available)</option>
+              <option value="">Automatic ({formatSats(snapshot.spendableBits)} sats available)</option>
               {#each snapshot.balances.filter((b) => b.spendableBits > 0) as bal (bal.mintUrl)}
                 <option value={bal.mintUrl}>{mintHost(bal.mintUrl)} ({formatSats(bal.spendableBits)} sats)</option>
               {/each}
@@ -1728,12 +1727,12 @@
             <div class="notice error" role="alert" data-testid="send-error">{sendError}</div>
           {/if}
           <button type="button" class="btn btn-primary" data-testid="send-ecash-submit" disabled={sendBusy || snapshot.spendableBits <= 0} on:click={() => void submitSendToken()}>
-            {sendBusy ? 'Creating token…' : 'Create Cashu token'}
+            {sendBusy ? 'Creating code…' : 'Create payment code'}
           </button>
         {/if}
       {:else}
         <div class="field">
-          <label for="send-invoice">Lightning invoice (BOLT-11)</label>
+          <label for="send-invoice">Lightning invoice</label>
           <textarea
             id="send-invoice"
             class="textarea"

@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Route } from '@playwright/test';
 
 const mintUrl = process.env.IRIS_MINT_INTEGRATION_URL ?? '';
 
@@ -75,7 +75,51 @@ test('full Cashu UI flow against real local cdk-mintd + fakewallet Lightning bac
     await bobReceive.getByTestId('receive-ecash-submit').click();
     await expect(bobReceive).toHaveCount(0, { timeout: 15_000 });
     await expect.poll(() => displayedSats(bob), { timeout: 15_000 }).toBeGreaterThan(0);
-    const bobAfterEcash = await displayedSats(bob);
+
+    // 2b. Answers to Bob get lost. His money comes in all the same, once.
+    let lostToken = '', afterLost = 0;
+    for (const alsoAfterwards of [false, true]) {
+      await alice.getByTestId('wallet-send').click();
+      await aliceSend.getByTestId('send-ecash-amount').fill('13');
+      await aliceSend.getByTestId('send-ecash-submit').click();
+      await expect(tokenInput).toHaveValue(/^cashu[AB]/, { timeout: 15_000 });
+      lostToken = await tokenInput.inputValue();
+      await aliceSend.getByRole('button', { name: 'Done' }).click();
+      const beforeLost = await displayedSats(bob);
+      let cut = 0;
+      const lose = async (route: Route) => {
+        cut += 1;
+        await route.fetch();
+        await route.abort();
+      };
+      await bobCtx.route('**/v1/swap', lose);
+      if (alsoAfterwards) await bobCtx.route('**/v1/checkstate', lose);
+      await bob.getByTestId('wallet-receive').click();
+      // A code from a mint that Bob knows goes on alone.
+      await bobReceive.getByTestId('receive-ecash-input').fill(lostToken);
+      if (alsoAfterwards) {
+        await expect(bobReceive.getByTestId('receive-error')).toBeVisible({ timeout: 15_000 });
+        expect(await displayedSats(bob)).toBe(beforeLost);
+      } else {
+        await expect(bobReceive).toHaveCount(0, { timeout: 15_000 });
+      }
+      expect(cut).toBeGreaterThan(0);
+      await bobCtx.unroute('**/v1/swap');
+      await bobCtx.unroute('**/v1/checkstate');
+      if (alsoAfterwards) {
+        await bobReceive.getByTestId('receive-ecash-submit').click();
+        await expect(bobReceive).toHaveCount(0, { timeout: 15_000 });
+      }
+      await expect.poll(() => displayedSats(bob), { timeout: 15_000 }).toBeGreaterThan(beforeLost);
+      afterLost = await displayedSats(bob);
+    }
+    await bob.getByTestId('wallet-receive').click();
+    await bobReceive.getByTestId('receive-ecash-input').fill(lostToken);
+    await expect(bobReceive.getByTestId('receive-error')).toHaveText('You already have the money from this code.', { timeout: 15_000 });
+    await expect(bobReceive.getByTestId('receive-ecash-submit')).toHaveCount(0);
+    expect(await displayedSats(bob)).toBe(afterLost);
+    await bob.reload();
+    await expect.poll(() => displayedSats(bob), { timeout: 15_000 }).toBe(afterLost);
 
     // 3. Bob creates a 10-sat BOLT-11 invoice and Alice pays it through Send -> Lightning (melt)
     await bob.getByTestId('wallet-receive').click();
@@ -97,7 +141,7 @@ test('full Cashu UI flow against real local cdk-mintd + fakewallet Lightning bac
 
     // 4. Bob settles the paid Lightning invoice and receives +10 sats
     await waitForReceiveModalToSettle(bob);
-    await expect.poll(() => displayedSats(bob), { timeout: 15_000 }).toBe(bobAfterEcash + 10);
+    await expect.poll(() => displayedSats(bob), { timeout: 15_000 }).toBe(afterLost + 10);
   } finally {
     await Promise.all([aliceCtx.close(), bobCtx.close()]);
   }

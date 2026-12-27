@@ -385,6 +385,7 @@
 
   const UNREADABLE_CODE = 'This payment code could not be read. Check that you copied all of it.';
   const USED_CODE = 'This payment code was already used, so its money is gone.';
+  const HERE_CODE = 'You already have the money from this code.';
   let receiveAsk = 0;
   /** Whoever pastes a whole code wants the money, not another button. A mint they don't use yet is asked about first. */
   async function inspectReceiveToken(raw: string): Promise<void> {
@@ -431,7 +432,9 @@
       receiveOpen = false;
       setNotice('ok', `Received ${formatSats(result.amountBits)} sats from ${mintHost(result.mintUrl)}.`);
     } catch (error) {
-      receivePreviewError = /already (been )?(spent|claimed|used)/i.test(errorText(error)) ? USED_CODE : errorText(error);
+      receivePreviewError = /already (been )?(spent|claimed|used)/i.test(errorText(error)) ? USED_CODE : /already received/i.test(errorText(error)) ? HERE_CODE : errorText(error);
+      // It can have come in just now, from a first try whose answer got lost.
+      if (receivePreviewError === HERE_CODE) snapshot = await walletTopLevelApi.getSnapshot(selectedWalletId).catch(() => snapshot);
     } finally {
       receiveBusy = false;
     }
@@ -1588,7 +1591,7 @@
           {#if receiveBusy}
             <p class="row-sub" role="status">Adding the money to your wallet…</p>
           {:else}
-            {#if receivePreviewError !== USED_CODE}
+            {#if receivePreviewError !== USED_CODE && receivePreviewError !== HERE_CODE}
               <button type="button" class="btn btn-primary" data-testid="receive-ecash-submit" on:click={() => void submitReceiveToken(true)}>
                 {receivePreview.trusted ? 'Try again' : 'Add mint and receive'}
               </button>

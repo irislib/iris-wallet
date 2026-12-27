@@ -16,8 +16,8 @@ const mintUrl = 'http://cashu-release-fixture.localhost';
 const mintKey = '0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798';
 const keysetId = '00' + createHash('sha256').update(Buffer.from(mintKey, 'hex')).digest('hex').slice(0, 14);
 const keyset = { id: keysetId, unit: 'sat', active: true, input_fee_ppk: 0 };
-const proof = { amount: 1, id: keysetId, secret: 'Iris wallet e2e fixture proof', C: mintKey };
-const token = 'cashuA' + Buffer.from(JSON.stringify({ token: [{ mint: mintUrl, proofs: [proof] }], unit: 'sat' })).toString('base64url');
+const code = (secret: string) => 'cashuA' + Buffer.from(JSON.stringify({ token: [{ mint: mintUrl, proofs: [{ amount: 1, id: keysetId, secret, C: mintKey }] }], unit: 'sat' })).toString('base64url');
+const token = code('Iris wallet e2e fixture proof');
 
 test('receives ecash token, persists across reload, reveals backup phrase, and switches wallets', async ({ page }) => {
   const headers = {
@@ -78,14 +78,20 @@ test('receives ecash token, persists across reload, reveals backup phrase, and s
 
   // From a mint this person uses, a pasted code is collected without another press.
   await page.getByTestId('wallet-receive').click();
-  await page.getByTestId('receive-ecash-input').fill(token);
+  await page.getByTestId('receive-ecash-input').fill(code('another fixture proof'));
   await expect(page.getByTestId('receive-modal')).toHaveCount(0, { timeout: 10_000 });
   await expect.poll(displayedSats).toBe('2');
 
-  // One that was used already says so, without showing the code again.
-  usedUp = true;
+  // The same code again brings nothing, and nothing is lost either.
   await page.getByTestId('wallet-receive').click();
   await page.getByTestId('receive-ecash-input').fill(token);
+  await expect(page.getByTestId('receive-error')).toHaveText('You already have the money from this code.', { timeout: 10_000 });
+  await expect(page.getByTestId('receive-ecash-submit')).toHaveCount(0);
+  await page.getByTestId('receive-ecash-other').click();
+
+  // One that was used already says so, without showing the code again.
+  usedUp = true;
+  await page.getByTestId('receive-ecash-input').fill(code('a used fixture proof'));
   await expect(page.getByTestId('receive-error')).toContainText('already used', { timeout: 10_000 });
   await expect(page.getByTestId('receive-ecash-submit')).toHaveCount(0);
   if (process.env.WALLET_SHOTS) await page.screenshot({ path: `${process.env.WALLET_SHOTS}/iw-again.png` });

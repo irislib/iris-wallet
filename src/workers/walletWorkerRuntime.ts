@@ -56,6 +56,7 @@ import type {
   WalletWorkerResult,
 } from './walletWorkerProtocol';
 import { getMintCapabilitySummary } from '../lib/mintCapabilities';
+import { findReceived } from './walletReceivedTokens';
 import {
   assertAutomaticPaymentFee,
   assertSatTokenUnit,
@@ -354,6 +355,15 @@ function paymentQuote(operation: MeltOperation): WalletPaymentQuote {
     status: 'prepared',
     totalBits: result.amountBits + result.feeBits,
   };
+}
+
+/** Undefined while this wallet can't look into its own past. */
+async function receivedToken(entry: { repositories: IndexedDbRepositories | null }, manager: Manager, mintUrl: string, token: string) {
+  const repository = entry.repositories?.receiveOperationRepository;
+  return repository && findReceived({
+    all: (url) => repository.getByMintUrl(url),
+    refresh: (id) => manager.ops.receive.refresh(id),
+  }, mintUrl, token);
 }
 
 async function getPaymentOperation(
@@ -850,6 +860,8 @@ async function executeCommand(
       const totalAmount = 'amount' in metadata && metadata.amount !== undefined
         ? Amount.from(metadata.amount).toNumber()
         : undefined;
+      const received = await serialize(() => receivedToken(entry, manager, mintUrl, token));
+      const got = received && operationResult(received);
       return {
         result: {
           mintUrl,
@@ -858,7 +870,10 @@ async function executeCommand(
           ...(totalAmount !== undefined ? { amountBits: totalAmount } : {}),
           known: Boolean(mint),
           trusted: mint?.trusted === true,
+          // Tells an app whose answer got lost that the money is here and not with somebody else.
+          ...(got !== undefined ? { received: got && { state: got.state, amountBits: got.amountBits - got.feeBits } } : {}),
         },
+        ...(got ? { mutatedWallet: entry } : {}),
       };
     }
     case 'wallet:receiveToken': {
@@ -878,8 +893,19 @@ async function executeCommand(
       if (!(await manager.mint.isTrustedMint(mintUrl))) {
         throw new Error('Confirm that you trust this token mint before receiving.');
       }
+      const before = (await entry.repositories?.receiveOperationRepository.getByMintUrl(mintUrl))?.filter((item) => item.state === 'finalized').map((item) => item.id);
+      const received = await serialize(() => receivedToken(entry, manager, mintUrl, token));
+      if (received?.state === 'executing') throw new Error('The mint is still working on this token. Try again in a moment.');
+      if (received && before?.includes(received.id)) throw new Error('This wallet has already received this token.');
+      // An earlier try whose answer got lost has just come through.
+      if (received) return { result: operationResult(received), mutatedWallet: entry };
       const prepared = await serialize(() => manager.ops.receive.prepare({ token }));
-      const finalized = await serialize(() => manager.ops.receive.execute(prepared.id));
+      const finalized = await serialize(() => manager.ops.receive.execute(prepared.id)).catch(async (error) => {
+        // The library fetches the money of a lost answer at once, and reports the lost answer all the same.
+        const now = await manager.ops.receive.get(prepared.id).catch(() => null);
+        if (now?.state !== 'finalized') throw error;
+        return now;
+      });
       return { result: operationResult(finalized), mutatedWallet: entry };
     }
     case 'wallet:preparePayment':

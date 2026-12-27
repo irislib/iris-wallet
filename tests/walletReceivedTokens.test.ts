@@ -1,6 +1,6 @@
-import { getEncodedToken, type ReceiveOperation } from '@cashu/coco-core';
+import { getEncodedToken, type ReceiveOperation, type SendOperation } from '@cashu/coco-core';
 import { describe, expect, it } from 'vitest';
-import { findReceived } from '../src/workers/walletReceivedTokens';
+import { findReceived, tookBack } from '../src/workers/walletReceivedTokens';
 
 const mint = 'https://mint.example.com';
 const proof = (secret: string) => ({ amount: 8, id: '009a1f293253e41e', secret, C: `02${'11'.repeat(32)}` });
@@ -37,5 +37,16 @@ describe('findReceived', () => {
   it('says that a receive is still open, and forgets one that never happened', async () => {
     expect(await findReceived(wallet([receive('lost', 'executing', 'a')]), mint, token('a'))).toMatchObject({ state: 'executing' });
     expect(await findReceived(wallet([receive('lost', 'executing', 'a')], { lost: 'rolled_back' }), mint, token('a'))).toBeNull();
+  });
+});
+
+describe('tookBack', () => {
+  const send = (state: string, ...secrets: string[]) => ({ id: state, state, token: { mint, proofs: secrets.map(proof) } }) as unknown as SendOperation;
+
+  it('knows a token that came back from one that is still out', () => {
+    const sent = [send('pending', 'a'), send('rolled_back', 'b'), { id: 'cancelled', state: 'rolled_back' } as unknown as SendOperation];
+    expect(tookBack(sent, token('a'))).toBe(false);
+    expect(tookBack(sent, token('b'))).toBe(true);
+    expect(tookBack(sent, token('c'))).toBe(false);
   });
 });

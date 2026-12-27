@@ -56,7 +56,7 @@ import type {
   WalletWorkerResult,
 } from './walletWorkerProtocol';
 import { getMintCapabilitySummary } from '../lib/mintCapabilities';
-import { findReceived } from './walletReceivedTokens';
+import { findReceived, tookBack } from './walletReceivedTokens';
 import {
   assertAutomaticPaymentFee,
   assertSatTokenUnit,
@@ -862,6 +862,7 @@ async function executeCommand(
         : undefined;
       const received = await serialize(() => receivedToken(entry, manager, mintUrl, token));
       const got = received && operationResult(received);
+      const back = !got && tookBack(await entry.repositories?.sendOperationRepository.getByMintUrl(mintUrl) ?? [], token);
       return {
         result: {
           mintUrl,
@@ -871,7 +872,7 @@ async function executeCommand(
           known: Boolean(mint),
           trusted: mint?.trusted === true,
           // Tells an app whose answer got lost that the money is here and not with somebody else.
-          ...(got !== undefined ? { received: got && { state: got.state, amountBits: got.amountBits - got.feeBits } } : {}),
+          ...(back ? { received: { state: 'finalized' } } : got !== undefined ? { received: got && { state: got.state, amountBits: got.amountBits - got.feeBits } } : {}),
         },
         ...(got ? { mutatedWallet: entry } : {}),
       };

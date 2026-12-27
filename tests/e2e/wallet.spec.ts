@@ -301,6 +301,35 @@ function makeValidBolt11(hrp: string): string {
   return `${hrp}1${[...data, ...checksum].map((v) => charset[v]).join('')}`;
 }
 
+test('Cashu rejects mismatched Lightning amounts before starting a payment', async ({ page }) => {
+  await page.context().route('**/*', (route) => new URL(route.request().url()).hostname === '127.0.0.1'
+    ? route.continue() : route.abort());
+  const ready = page.waitForEvent('worker', (worker) => worker.url().includes('wallet.worker'));
+  await page.goto('/');
+  const workerUrl = (await ready).url();
+  await expect(page.getByTestId('wallet-balance')).toBeVisible();
+  // Use the built worker with a fresh, empty wallet. The UI only submits whole sats.
+  const errors = await page.evaluate(async ({ workerUrl, invoice }) => {
+    const worker = new Worker(workerUrl, { type: 'module' });
+    const results = [];
+    for (const type of ['wallet:preparePayment', 'wallet:payInvoice']) {
+      for (const expectedBits of [20, 21.5, 22]) {
+        const requestId = 'payment_' + results.length;
+        const reply = new Promise((resolve) => {
+          worker.onmessage = ({ data }) => { if (data.requestId === requestId) resolve(data); };
+        });
+        worker.postMessage({ type, requestId, intentId: requestId, invoice, expectedBits, maxFeeBits: 0 });
+        results.push(await reply);
+      }
+    }
+    worker.terminate();
+    return results;
+  }, { workerUrl, invoice: makeValidBolt11('lnbc210n') });
+  for (const error of errors) {
+    expect(error).toMatchObject({ type: 'wallet:error', message: expect.stringMatching(/amount/i), paymentStarted: false });
+  }
+});
+
 function encodeWsTextFrame(text: string): Buffer {
   const payload = Buffer.from(text, 'utf8');
   if (payload.length < 126) {

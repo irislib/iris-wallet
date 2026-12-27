@@ -1,3 +1,23 @@
+import { parseBolt11Millisats } from '@iris/nostr-content/bolt11';
+
+const MAX_INVOICE_LENGTH = 20_000;
+
+export function assertInvoiceAmount(invoice: string, expectedBits: number): void {
+  if (!Number.isSafeInteger(expectedBits) || expectedBits <= 0 || expectedBits > 100_000_000) {
+    throw new Error('Invalid payment amount. Enter 1 to 100,000,000 whole sats.');
+  }
+  if (!invoice || invoice.length > MAX_INVOICE_LENGTH) {
+    throw new Error('Invalid payment invoice.');
+  }
+  const millisats = parseBolt11Millisats(invoice);
+  if (millisats === null) {
+    throw new Error('Invalid payment invoice. Include an exact sat amount.');
+  }
+  if (millisats !== expectedBits * 1_000) {
+    throw new Error('Invoice amount does not match the requested payment amount.');
+  }
+}
+
 export function normalizeWalletMintUrl(value: string): string {
   const url = new URL(value.trim());
   if (url.username || url.password) {

@@ -10,7 +10,6 @@ import {
   type SendOperation,
 } from '@cashu/coco-core';
 import { IndexedDbRepositories } from '@cashu/coco-indexeddb';
-import { parseBolt11Millisats } from '@iris/nostr-content/bolt11';
 import {
   DEFAULT_SHARED_WALLET_ID,
   SharedWalletError,
@@ -59,6 +58,7 @@ import { getMintCapabilitySummary } from '../lib/mintCapabilities';
 import { findReceived, tookBack } from './walletReceivedTokens';
 import {
   assertAutomaticPaymentFee,
+  assertInvoiceAmount,
   assertSatTokenUnit,
   formatWalletMintError,
   normalizeWalletMintUrl,
@@ -72,7 +72,6 @@ import { claimExternalMintQuotes, type SettledExternalQuoteStore } from './walle
 import { LockedMintClaimController } from './walletLockedMintClaim';
 
 const MAX_TOKEN_LENGTH = 200_000;
-const MAX_INVOICE_LENGTH = 20_000;
 const MAX_BITS = 100_000_000;
 
 type WorkerRuntime = {
@@ -436,12 +435,9 @@ async function resolvePaymentIntent(
   request: InvoicePaymentRequest,
 ): Promise<WalletPaymentIntent> {
   const invoice = request.invoice.trim();
-  const expectedBits = assertBits(request.expectedBits);
-  if (!invoice || invoice.length > MAX_INVOICE_LENGTH) throw new Error('Invalid Lightning invoice.');
+  const { expectedBits } = request;
   assertPaymentIntentId(request.intentId);
-  if (parseBolt11Millisats(invoice) !== expectedBits * 1_000) {
-    throw new Error('Lightning invoice amount does not match the payment.');
-  }
+  assertInvoiceAmount(invoice, expectedBits);
   const invoiceHash = await hashWalletInvoice(invoice);
   const existing = await readPaymentIntent(walletId, request.intentId);
   if (existing) {

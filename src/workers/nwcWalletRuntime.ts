@@ -1,4 +1,3 @@
-import { parseBolt11Millisats } from '@iris/nostr-content/bolt11';
 import { SharedWalletError } from '@iris/wallet';
 import type {
   WalletMintInvoice,
@@ -13,8 +12,8 @@ import {
   type NwcWalletRecord,
 } from './walletRegistryStore';
 import type { WalletWorkerRequest, WalletWorkerResult } from './walletWorkerProtocol';
+import { assertInvoiceAmount } from './walletValidation';
 
-const MAX_INVOICE_LENGTH = 20_000;
 const MAX_BITS = 100_000_000;
 
 type PreparedNwcIntent = {
@@ -44,17 +43,7 @@ function assertBits(value: number): number {
 
 function assertInvoiceMatchesAmount(rawInvoice: string, expectedBits: number): string {
   const invoice = rawInvoice.trim().replace(/^lightning:/i, '').trim();
-  if (!invoice || invoice.length > MAX_INVOICE_LENGTH) {
-    throw new Error('Invalid Lightning invoice.');
-  }
-  const bits = assertBits(expectedBits);
-  const millisats = parseBolt11Millisats(invoice);
-  if (millisats === null) {
-    throw new Error('Lightning invoice must include an exact sat amount.');
-  }
-  if (millisats !== bits * 1000) {
-    throw new Error('Invoice amount does not match the requested payment amount.');
-  }
+  assertInvoiceAmount(invoice, expectedBits);
   return invoice;
 }
 
